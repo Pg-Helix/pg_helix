@@ -1,0 +1,128 @@
+\ir setup.sql
+-- One-time setup for a fresh database, run as a superuser from the repo
+-- root (included by quickstart.sql and late-writer.sql).
+-- helix_owner ends up owning the extension; helix_worker is the only role
+-- a worker process needs.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_owner') THEN
+        CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_worker') THEN
+        CREATE ROLE helix_worker NOLOGIN;
+    END IF;
+END $$;
+DO
+CREATE EXTENSION helix;
+CREATE EXTENSION
+-- Move ownership off the superuser so row-level security applies
+-- (also installed at $(pg_config --sharedir)/extension/).
+\set ECHO none
+DO
+GRANT USAGE ON SCHEMA helix_ai TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
+GRANT
+-- helix_owner creates the <table>_ai view and capture trigger, and reads
+-- registered tables.
+GRANT CREATE ON SCHEMA public TO helix_owner;
+GRANT
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+ALTER DEFAULT PRIVILEGES
+-- Every session that registers or changes tables sets its tenant.
+SET helix.tenant = 'demo';
+SET
+CREATE TABLE public.docs (id bigint PRIMARY KEY, body text);
+CREATE TABLE
+SELECT helix_ai.register_source('public', 'docs', 'embed-demo', 'rev1', 'pipeline-v1', 3, 'cosine') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+-- The capture trigger queues a job for every changed row.
+INSERT INTO public.docs VALUES (1, 'hello');
+INSERT 0 1
+SELECT id, body, ai_status, ai_value FROM public.docs_ai;
+ id | body  | ai_status | ai_value 
+----+-------+-----------+----------
+  1 | hello | pending   | 
+(1 row)
+
+-- A worker claims the job and starts computing an embedding for 'hello'.
+-- The 300-second lease keeps this demo's interleaving stable however
+-- slowly you run it (the default lease is 30 seconds).
+SET ROLE helix_worker;
+SET
+SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+RESET ROLE;
+RESET
+-- Meanwhile the row changes.
+UPDATE public.docs SET body = 'hello, world' WHERE id = 1;
+UPDATE 1
+-- The worker's result is for the old text, so it is rejected.
+SET ROLE helix_worker;
+SET
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.1, 0.2, 0.3]') AS late_publish;
+ late_publish 
+--------------
+ stale_source
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT id, body, ai_status, ai_value FROM public.docs_ai;
+ id |     body     | ai_status | ai_value 
+----+--------------+-----------+----------
+  1 | hello, world | pending   | 
+(1 row)
+
+-- The UPDATE queued a new job. Claim it, publish, and the row is ready.
+SET ROLE helix_worker;
+SET
+SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.4, 0.5, 0.6]') AS publish;
+ publish 
+---------
+ ok
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT id, body, ai_status, ai_value FROM public.docs_ai;
+ id |     body     | ai_status |    ai_value     
+----+--------------+-----------+-----------------
+  1 | hello, world | ready     | [0.4, 0.5, 0.6]
+(1 row)
+
+-- Another change, claimed by a worker, and then the row is deleted.
+UPDATE public.docs SET body = 'goodbye' WHERE id = 1;
+UPDATE 1
+SET ROLE helix_worker;
+SET
+SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+RESET ROLE;
+RESET
+DELETE FROM public.docs WHERE id = 1;
+DELETE 1
+-- The in-flight result cannot bring the deleted row's value back.
+SET ROLE helix_worker;
+SET
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.7, 0.8, 0.9]') AS publish_after_delete;
+ publish_after_delete 
+----------------------
+ tombstoned
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT source_key, status, value FROM helix_ai.status;
+ source_key  | status  | value 
+-------------+---------+-------
+ {"id": "1"} | deleted | 
+(1 row)
+

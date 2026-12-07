@@ -1,0 +1,31 @@
+-- One-time setup for a fresh database, run as a superuser from the repo
+-- root (included by quickstart.sql and late-writer.sql).
+-- helix_owner ends up owning the extension; helix_worker is the only role
+-- a worker process needs.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_owner') THEN
+        CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_worker') THEN
+        CREATE ROLE helix_worker NOLOGIN;
+    END IF;
+END $$;
+
+CREATE EXTENSION helix;
+
+-- Move ownership off the superuser so row-level security applies
+-- (also installed at $(pg_config --sharedir)/extension/).
+\set ECHO none
+\ir ../sql/helix_post_install_ownership.sql
+\set ECHO all
+
+GRANT USAGE ON SCHEMA helix_ai TO helix_worker;
+GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_worker;
+GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_worker;
+GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
+
+-- helix_owner creates the <table>_ai view and capture trigger, and reads
+-- registered tables.
+GRANT CREATE ON SCHEMA public TO helix_owner;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;

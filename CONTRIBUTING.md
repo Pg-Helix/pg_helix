@@ -1,9 +1,15 @@
 # Contributing
 
-- Work starts from an issue. Reference it in the PR (`Closes #n`).
-- Branch from `main`: `feat/…`, `fix/…`, `docs/…`, `chore/…`. Never push to `main` directly.
-- Every PR needs one approving review from a CODEOWNER and passing checks.
-- Commits: imperative, one logical change each. Sign off with `-s` if the repo adopts a DCO (decided via ADR).
-- Design changes go through an RFC/ADR in the private `helix-atlas` repo first; link it in the issue.
-- Do not claim features, benchmarks, SLAs or security guarantees that are not backed by tests or evidence in this repo.
-- Trust boundaries are not negotiable: proposing, approval, admission and dispatch credentials stay in separate processes.
+pg_helix has one maintainer. Issues and pull requests are welcome.
+
+- **License.** Contributions are accepted under the PostgreSQL License, the license of this project (inbound = outbound). There is no CLA.
+- **Pull requests.** Branch from `main` and open a pull request. It merges when CI passes: `installcheck (16)`, `installcheck (17)`, `installcheck (18)` and `version-check`.
+- **Tests.** Run the same script CI runs, once per PostgreSQL version:
+
+  ```sh
+  docker run --rm -v "$PWD":/src:ro postgres:17 /src/ci/run-tests.sh
+  ```
+
+  It runs the regression tests, the two-session concurrency tests and both examples. If you change an example, update its `.out` file in the same pull request.
+- **Released SQL is frozen.** Never edit a released `sql/helix--X.Y.Z.sql`. A new version adds two files: an upgrade script `sql/helix--<old>--<new>.sql` and a full install script `sql/helix--<new>.sql`, both listed in the Makefile's `DATA`. Bump the version in `helix.control`, `version()`, `META.json` (`version`, `provides.helix`) and `CHANGELOG.md`; `sh ci/check-version.sh` checks that they agree. Update the available-versions check in `ci/run-tests.sh` to match.
+- **No claims without tests.** Do not document a feature, guarantee or benchmark that a test or CI run in this repository does not back.

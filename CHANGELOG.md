@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First release, status testing. Tested on PostgreSQL 16, 17 and 18.
+
+### Added
+
+- `helix_ai.register_source`: registers a table for one model, revision and pipeline. The row key is read from the table's primary key (composite keys work). Tables without a primary key are rejected, and the caller needs TRIGGER privilege on the table. `model_revision` is part of the registration's identity, so a new revision is a new registration.
+- `<table>_ai` view (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and the `helix_ai.status` view.
+- Tenant isolation: row-level security on `helix_ai.source` and `helix_ai.derived_value`, keyed on the `helix.tenant` setting.
+- Change capture: a trigger turns every INSERT, UPDATE and DELETE on a registered table into a job in the `helix_ai.job` outbox.
+- `helix_ai.claim_job`: leases the oldest claimable job for one model (`FOR UPDATE SKIP LOCKED`), and dead-letters a job after too many attempts.
+- `helix_ai.publish_result`: compare-and-set. A result is accepted only if the lease, the row's digest and generation, and the registration's current model and pipeline all still match. Otherwise it returns `stale_lease`, `stale_source`, `tombstoned`, `model_mismatch`, `pipeline_mismatch` or `dead_lettered`.
+- Tombstones: once a row is deleted, no in-flight result can write its value back.
+- Generation fence: after a delete and an identical re-insert, a result computed for the old row is rejected.
+- `helix_ai.get_job_input`: gives a worker the current row for a job it holds the lease on, and nothing else.
+- `helix_ai.request_refresh`: re-queues one row. The caller needs SELECT on the table.
+- A worker role needs only `USAGE` on schema `helix_ai` and `EXECUTE` on `claim_job`, `get_job_input` and `publish_result`, and no table access.
+- `examples/quickstart.sql` and `examples/late-writer.sql`. CI runs both and checks their output.
+
+### Known limitations
+
+- pg_helix ships no worker and makes no model calls. You run the worker.
+- Changes from a session without `helix.tenant` set are not captured: no job is queued and no error is raised. Set `helix.tenant` in every session that writes to a registered table.
+- One table can be registered by one tenant. `<table>_ai` shows the first registration in that tenant. Read later registrations (for example a new model revision) from `helix_ai.derived_value` by `source_id`.
+- The row digest covers the whole row, so a change to any column re-queues every registration on the table.
+- A rejected result does not complete its job. The job becomes claimable again when its lease expires, and is dead-lettered after `p_max_attempts` (default 5) claims.
+- Installing needs a superuser, followed by the post-install ownership script.
+- No upgrade scripts yet.
+- Comments in the SQL and tests reference design documents (ADR/RFC numbers) in a repository that is not public.

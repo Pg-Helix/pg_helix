@@ -1,25 +1,76 @@
-# helix-kernel
+# pg_helix
 
-Native AI SQL, versioned sidecars, jobs/outbox, authority schema and admission.
+A PostgreSQL extension (`helix`) that keeps AI-derived values, such as embeddings and labels, consistent with the rows they were computed from.
 
-| | |
-|---|---|
-| Ownership group | Database Kernel |
-| Primary form | C / SQL |
-| Visibility | PUBLIC |
-| Status | **Design phase.** Nothing here is implemented or supported yet. |
+A worker that stores embeddings in Postgres typically reads a row, calls a model, and writes the result back. If the row changes while the model call is in flight, a slow worker can write the embedding of the old text over the embedding of the new text, and nothing reports an error. `helix` records every row change as a job, and accepts a worker's result only if the row is still the version the worker read. A late result is rejected with a reason (`stale_source`, `tombstoned`, ...), and a deleted row's value cannot be written back. [`examples/late-writer.sql`](examples/late-writer.sql) shows the race without and with `helix`.
 
-Design source of truth: the private `helix-atlas` repository (`architecture/repos/helix-kernel.md`).
-Organization master prompt: PgHelix Organization Master Prompt, 16 Oct 2026.
+## Status
 
-## Build and test
+- Version 0.1.0, release status: testing.
+- One maintainer.
+- Tested in CI on PostgreSQL 16, 17 and 18. No other versions are claimed.
 
-`make installcheck (PostgreSQL 16-18, PGXS)` — to be wired up when the first implementation milestone lands.
+## What it is not
+
+- It ships no worker and calls no models. You run the worker. The worker protocol is three functions: `claim_job`, `get_job_input` and `publish_result`.
+- No support for managed PostgreSQL services is claimed. Installing needs a superuser for `CREATE EXTENSION`, followed by a post-install ownership script.
+
+## Install from source
+
+You need the PostgreSQL 16+ server development files (`pg_config`) and `make`. Nothing is compiled: the extension is SQL and PL/pgSQL.
+
+```sh
+git clone https://github.com/Pg-Helix/pg_helix.git
+cd pg_helix
+make install    # may need sudo
+```
+
+## Quickstart
+
+From the repository root, as a superuser, on a scratch database:
+
+```sh
+createdb helix_quickstart
+psql -X -v ON_ERROR_STOP=1 -d helix_quickstart -f examples/quickstart.sql
+```
+
+The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), registers a table, and takes a worker through three steps: a late result rejected after the row changed, a successful publish, and a result rejected after the row was deleted. Compare your output with [`examples/quickstart.out`](examples/quickstart.out). CI runs both examples and fails if the output differs.
+
+## Setup in your own database
+
+[`examples/setup.sql`](examples/setup.sql) is the full sequence. In short:
+
+- **`helix_owner`** (`NOLOGIN NOSUPERUSER NOBYPASSRLS`) owns everything in `helix_ai` after the post-install step, so row-level security applies inside the extension's own functions. It needs `USAGE, CREATE` on each schema whose tables you register (for the `<table>_ai` views), and `SELECT, TRIGGER` on those tables. `setup.sql`'s `ALTER DEFAULT PRIVILEGES` only covers tables later created by the role that ran it; for tables your application role creates, grant per table or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`.
+- **`helix_worker`** is the role your worker connects as. It needs `USAGE` on schema `helix_ai` and `EXECUTE` on `claim_job`, `get_job_input` and `publish_result`, and no access to your tables.
+- **Post-install step:** after `CREATE EXTENSION helix`, run the ownership script that `make install` puts next to the extension, in the same database:
+
+  ```sh
+  psql -X -v ON_ERROR_STOP=1 -d yourdb -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql"
+  ```
+
+- **Tenant:** every session that registers tables or writes to registered tables must `SET helix.tenant = '...'`. Writes from a session without it are **not captured**: no job is queued and no error is raised.
+
+## API
+
+Functions in schema `helix_ai`, from `\df helix_ai.*` on an installed 0.1.0:
+
+| Function | Returns | Who can call |
+|---|---|---|
+| `register_source(p_schema name, p_table name, p_model_id text, p_model_revision text, p_pipeline_version text, p_dims integer DEFAULT NULL, p_metric text DEFAULT NULL)` | `bigint` (source id) | PUBLIC; needs TRIGGER on the table |
+| `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
+| `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
+| `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
+| `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
+| `version()` | `text` | PUBLIC |
+
+`publish_outcome` is one of `ok`, `stale_lease`, `stale_source`, `model_mismatch`, `pipeline_mismatch`, `tombstoned` or `dead_lettered`. `p_target_model` is `<model_id>:<model_revision>`.
+
+Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
+
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`.
+
+Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-Not yet decided. The license is an ADR in `helix-atlas`; until it is accepted, no license is granted and all rights are reserved.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+[PostgreSQL License](LICENSE). See also [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

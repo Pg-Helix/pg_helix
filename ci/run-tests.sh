@@ -14,3 +14,8 @@ su postgres -c "cd /build && PGHOST=/tmp make installcheck" || { cat /build/regr
 test -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql" || { echo "post-install script not installed"; exit 1; }
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-selftest"
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-check"
+# The examples the README points to: each runs on a fresh database and must
+# reproduce its checked-in output exactly, so the docs cannot go stale.
+for ex in quickstart late-writer; do
+    su postgres -c "cd /build && createdb -h /tmp helix_example_$ex && psql -h /tmp -X -v ON_ERROR_STOP=1 -d helix_example_$ex -f examples/$ex.sql" | diff -u examples/$ex.out -
+done
