@@ -665,6 +665,10 @@ BEGIN
 
     IF v_job.attempts > p_max_attempts THEN
         UPDATE helix_ai.job SET dead_letter = true WHERE job_id = v_job_id;
+        -- helix_ai.derived_value is tenant-RLS'd and a worker session
+        -- normally has no helix.tenant: take it from the job, as
+        -- publish_result does, or this UPDATE silently matches no row.
+        PERFORM set_config('helix.tenant', v_job.tenant, true);
         UPDATE helix_ai.derived_value
         SET status = 'failed'
         WHERE source_id = v_job.source_id AND source_key = v_job.source_key
