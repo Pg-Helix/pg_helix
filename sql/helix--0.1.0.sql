@@ -53,7 +53,14 @@ CREATE TABLE helix_ai.source (
     metric           text,
     pipeline_version text NOT NULL,
     created_at       timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (tenant, schema_name, table_name, model_id, pipeline_version)
+    -- model_revision is part of this binding's identity, not metadata on
+    -- top of it: a changed revision under the SAME model_id/pipeline
+    -- must register as a genuinely distinct source, or a real-provider
+    -- revision cutover would silently compare new query vectors against
+    -- old document vectors published under the old revision. Previously
+    -- omitted here, which made a second register_source call for a new
+    -- revision raise a unique_violation instead of creating a new row.
+    UNIQUE (tenant, schema_name, table_name, model_id, model_revision, pipeline_version)
 );
 
 ALTER TABLE helix_ai.source ENABLE ROW LEVEL SECURITY;
@@ -155,6 +162,14 @@ DECLARE
 BEGIN
     SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
 
+    -- Plain CREATE, never CREATE OR REPLACE: this view joins one fixed
+    -- source_id, and register_source only calls this for a table's FIRST
+    -- binding in a tenant. Replacing it would silently repoint existing
+    -- readers at another binding (or another tenant's, whose rows RLS
+    -- hides, turning every ai_value NULL). A later binding for the same
+    -- table (e.g. a revision cutover) is read from helix_ai.derived_value
+    -- by its own source_id. A second tenant registering the same table
+    -- fails here with "relation already exists", loudly.
     EXECUTE format(
         'CREATE VIEW %I.%I WITH (security_invoker = true) AS
          SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
@@ -207,6 +222,7 @@ DECLARE
     v_relid       oid;
     v_key_columns name[];
     v_id          bigint;
+    v_existing    helix_ai.source%ROWTYPE;
     -- The real caller's effective role, not current_user: inside a
     -- SECURITY DEFINER function current_user is already this function's
     -- owner for the whole call, so has_table_privilege(current_user, ...)
@@ -256,11 +272,40 @@ BEGIN
         RAISE EXCEPTION 'helix: table %.% has no primary key; register_source requires a stable row key', p_schema, p_table;
     END IF;
 
+    -- Idempotent under a concurrent duplicate call for the exact same
+    -- binding: ON CONFLICT DO NOTHING + a fallback SELECT, rather than
+    -- letting the unique_violation propagate. A caller that catches that
+    -- error and immediately re-queries in the SAME transaction would hit
+    -- "current transaction is aborted" instead of finding the row --
+    -- fixed here, once, for every caller, rather than requiring a
+    -- SAVEPOINT in each one.
     INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version)
     VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version)
+    ON CONFLICT (tenant, schema_name, table_name, model_id, model_revision, pipeline_version) DO NOTHING
     RETURNING id INTO v_id;
 
-    PERFORM helix_ai._create_enriched_view(v_id);
+    IF v_id IS NULL THEN
+        -- Same binding already registered: return it, but only if the
+        -- call agrees with what is stored. A repeat call with different
+        -- dims/metric (or a changed primary key) must not silently get
+        -- the old binding back.
+        SELECT * INTO v_existing FROM helix_ai.source
+        WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table
+          AND model_id = p_model_id AND model_revision = p_model_revision AND pipeline_version = p_pipeline_version;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'helix: register_source for %.% conflicted with an existing binding that is not visible; retry', p_schema, p_table;
+        END IF;
+        IF (v_existing.dims, v_existing.metric, v_existing.key_columns) IS DISTINCT FROM (p_dims, p_metric, v_key_columns) THEN
+            RAISE EXCEPTION 'helix: %.% is already registered for this model/revision/pipeline with different dims, metric or key columns',
+                p_schema, p_table;
+        END IF;
+        v_id := v_existing.id;
+    ELSIF NOT EXISTS (SELECT 1 FROM helix_ai.source
+                      WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table AND id <> v_id) THEN
+        -- First binding for this table in this tenant: it owns <table>_ai.
+        PERFORM helix_ai._create_enriched_view(v_id);
+    END IF;
+
     PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);
 
     RETURN v_id;
