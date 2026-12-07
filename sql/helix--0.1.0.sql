@@ -162,20 +162,16 @@ DECLARE
 BEGIN
     SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
 
-    -- CREATE OR REPLACE, not a plain CREATE: a second source registered
-    -- for the SAME table (a real-provider revision/binding cutover,
-    -- ADR-0007) must not fail this view with "relation already exists".
-    -- This view only ever joins one fixed source_id's sidecar data by
-    -- construction (see the join condition below), so it reflects
-    -- whichever source was registered most recently for this table --
-    -- an existing, now-explicit limitation of this single-binding
-    -- convenience view. No current caller relies on it for a table that
-    -- ever has more than one binding (Workflow 1's demo tables have
-    -- exactly one; Workflow 2/cortex never queries this view at all,
-    -- reading helix_ai.derived_value directly with its own explicit
-    -- source_id filter instead).
+    -- Plain CREATE, never CREATE OR REPLACE: this view joins one fixed
+    -- source_id, and register_source only calls this for a table's FIRST
+    -- binding in a tenant. Replacing it would silently repoint existing
+    -- readers at another binding (or another tenant's, whose rows RLS
+    -- hides, turning every ai_value NULL). A later binding for the same
+    -- table (e.g. a revision cutover) is read from helix_ai.derived_value
+    -- by its own source_id. A second tenant registering the same table
+    -- fails here with "relation already exists", loudly.
     EXECUTE format(
-        'CREATE OR REPLACE VIEW %I.%I WITH (security_invoker = true) AS
+        'CREATE VIEW %I.%I WITH (security_invoker = true) AS
          SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
          FROM %I.%I AS src
          LEFT JOIN helix_ai.derived_value dv
@@ -226,6 +222,7 @@ DECLARE
     v_relid       oid;
     v_key_columns name[];
     v_id          bigint;
+    v_existing    helix_ai.source%ROWTYPE;
     -- The real caller's effective role, not current_user: inside a
     -- SECURITY DEFINER function current_user is already this function's
     -- owner for the whole call, so has_table_privilege(current_user, ...)
@@ -288,12 +285,27 @@ BEGIN
     RETURNING id INTO v_id;
 
     IF v_id IS NULL THEN
-        SELECT id INTO v_id FROM helix_ai.source
+        -- Same binding already registered: return it, but only if the
+        -- call agrees with what is stored. A repeat call with different
+        -- dims/metric (or a changed primary key) must not silently get
+        -- the old binding back.
+        SELECT * INTO v_existing FROM helix_ai.source
         WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table
           AND model_id = p_model_id AND model_revision = p_model_revision AND pipeline_version = p_pipeline_version;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'helix: register_source for %.% conflicted with an existing binding that is not visible; retry', p_schema, p_table;
+        END IF;
+        IF (v_existing.dims, v_existing.metric, v_existing.key_columns) IS DISTINCT FROM (p_dims, p_metric, v_key_columns) THEN
+            RAISE EXCEPTION 'helix: %.% is already registered for this model/revision/pipeline with different dims, metric or key columns',
+                p_schema, p_table;
+        END IF;
+        v_id := v_existing.id;
+    ELSIF NOT EXISTS (SELECT 1 FROM helix_ai.source
+                      WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table AND id <> v_id) THEN
+        -- First binding for this table in this tenant: it owns <table>_ai.
+        PERFORM helix_ai._create_enriched_view(v_id);
     END IF;
 
-    PERFORM helix_ai._create_enriched_view(v_id);
     PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);
 
     RETURN v_id;
