@@ -1,6 +1,6 @@
 CREATE EXTENSION helix;
 -- Ownership hardening (ADR-0006 decision 1, helix-atlas): see
--- sql/post_install_ownership.sql, the single canonical script both this
+-- sql/helix_post_install_ownership.sql, the single canonical script both this
 -- file and helix-foundry's deployment init script run -- not three
 -- hand-maintained copies of the same object list. \i (not \ir), relative
 -- to the process CWD: pg_regress feeds each test file to psql via stdin
@@ -11,7 +11,7 @@ CREATE EXTENSION helix;
 -- test/concurrency's original `\i _install.sql`).
 CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
 CREATE ROLE helix_worker NOLOGIN;
-\i sql/post_install_ownership.sql
+\i sql/helix_post_install_ownership.sql
 -- Ownership hardening (ADR-0006 decision 1, helix-atlas): CREATE
 -- EXTENSION must run as a privileged installer, but nothing requires
 -- that installer to keep ownership -- and nothing should: FORCE ROW
