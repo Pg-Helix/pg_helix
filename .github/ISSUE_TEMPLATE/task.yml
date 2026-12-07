@@ -10,6 +10,3 @@ body:
     id: accept
     attributes: {label: Acceptance criteria, description: Measurable; include failure behaviour.}
     validations: {required: true}
-  - type: input
-    id: design
-    attributes: {label: Design link (helix-atlas RFC/ADR)}

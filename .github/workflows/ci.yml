@@ -16,3 +16,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run pg_regress on PostgreSQL ${{ matrix.pg }}
         run: docker run --rm -v "$PWD":/src:ro postgres:${{ matrix.pg }} /src/ci/run-tests.sh
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version agrees across control, SQL, META.json and CHANGELOG
+        run: sh ci/check-version.sh

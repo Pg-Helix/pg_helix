@@ -1,0 +1,112 @@
+\ir setup.sql
+-- One-time setup for a fresh database, run as a superuser from the repo
+-- root (included by quickstart.sql and late-writer.sql).
+-- helix_owner ends up owning the extension; helix_worker is the only role
+-- a worker process needs.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_owner') THEN
+        CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_worker') THEN
+        CREATE ROLE helix_worker NOLOGIN;
+    END IF;
+END $$;
+DO
+CREATE EXTENSION helix;
+CREATE EXTENSION
+-- Move ownership off the superuser so row-level security applies
+-- (also installed at $(pg_config --sharedir)/extension/).
+\set ECHO none
+DO
+GRANT USAGE ON SCHEMA helix_ai TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_worker;
+GRANT
+GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
+GRANT
+-- helix_owner creates the <table>_ai view and capture trigger, and reads
+-- registered tables.
+GRANT CREATE ON SCHEMA public TO helix_owner;
+GRANT
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+ALTER DEFAULT PRIVILEGES
+-- 1. Naive: a queue table, and workers that write back by primary key.
+CREATE TABLE public.naive_docs (id bigint PRIMARY KEY, body text, embedding text);
+CREATE TABLE
+CREATE TABLE public.naive_queue (doc_id bigint, body_seen text);
+CREATE TABLE
+INSERT INTO public.naive_docs (id, body) VALUES (1, 'v1');
+INSERT 0 1
+-- Slow worker A takes the job and reads v1.
+INSERT INTO public.naive_queue SELECT id, body FROM public.naive_docs WHERE id = 1;
+INSERT 0 1
+-- The row changes to v2. Fast worker B reads v2.
+UPDATE public.naive_docs SET body = 'v2' WHERE id = 1;
+UPDATE 1
+INSERT INTO public.naive_queue SELECT id, body FROM public.naive_docs WHERE id = 1;
+INSERT 0 1
+-- B finishes first and writes the embedding of v2.
+UPDATE public.naive_docs SET embedding = 'embedding(v2)' WHERE id = 1;
+UPDATE 1
+-- A finishes later and writes the embedding of v1 over it.
+UPDATE public.naive_docs SET embedding = 'embedding(v1)' WHERE id = 1;
+UPDATE 1
+-- The row says v2, its embedding is for v1, and nothing reports an error.
+SELECT id, body, embedding FROM public.naive_docs;
+ id | body |   embedding   
+----+------+---------------
+  1 | v2   | embedding(v1)
+(1 row)
+
+-- 2. The same sequence through helix.
+SET helix.tenant = 'demo';
+SET
+CREATE TABLE public.docs (id bigint PRIMARY KEY, body text);
+CREATE TABLE
+SELECT helix_ai.register_source('public', 'docs', 'embed-demo', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+INSERT INTO public.docs VALUES (1, 'v1');
+INSERT 0 1
+-- Slow worker A claims the job for v1.
+SET ROLE helix_worker;
+SET
+SELECT job_id AS a_job, lease_epoch AS a_epoch, source_digest AS a_digest, target_model AS a_model, pipeline_version AS a_pipeline
+FROM helix_ai.claim_job('embed-demo:rev1', 300) \gset
+RESET ROLE;
+RESET
+-- The row changes to v2. Fast worker B claims the job for v2.
+UPDATE public.docs SET body = 'v2' WHERE id = 1;
+UPDATE 1
+SET ROLE helix_worker;
+SET
+SELECT job_id AS b_job, lease_epoch AS b_epoch, source_digest AS b_digest, target_model AS b_model, pipeline_version AS b_pipeline
+FROM helix_ai.claim_job('embed-demo:rev1', 300) \gset
+-- B publishes first.
+SELECT helix_ai.publish_result(:'b_job', :b_epoch, :'b_digest', :'b_model', :'b_pipeline', '"embedding(v2)"') AS worker_b;
+ worker_b 
+----------
+ ok
+(1 row)
+
+-- A publishes later, and is rejected.
+SELECT helix_ai.publish_result(:'a_job', :a_epoch, :'a_digest', :'a_model', :'a_pipeline', '"embedding(v1)"') AS worker_a;
+   worker_a   
+--------------
+ stale_source
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT id, body, ai_status, ai_value FROM public.docs_ai;
+ id | body | ai_status |    ai_value     
+----+------+-----------+-----------------
+  1 | v2   | ready     | "embedding(v2)"
+(1 row)
+

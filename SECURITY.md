@@ -1,6 +1,7 @@
 # Security policy
 
-Do not open a public issue for a vulnerability. Report it privately through GitHub's
-"Report a vulnerability" (Security tab → Advisories) on this repository.
+Report a vulnerability privately: on this repository's **Security** tab, choose **Report a vulnerability**. Please do not open a public issue.
 
-No SLA or supported-version table exists yet; both will be published with the first release.
+Supported versions: the latest 0.1.x release.
+
+pg_helix has one maintainer. Reports are handled on a best-effort basis, with no guaranteed response time.

@@ -2,12 +2,9 @@
 
 Closes #
 
-## Design link
-<!-- RFC / ADR in helix-atlas, or "none needed" -->
-
 ## Checklist
 - [ ] Tests added or updated; they check behaviour, not implementation
-- [ ] Docs / contracts updated (one canonical owner per contract)
-- [ ] No credentials, tenant data or private design text committed
-- [ ] Touches authority functions, privileges, tenant boundaries, migrations or dispatch handlers? -> owning maintainer requested
-- [ ] Failure / recovery behaviour described
+- [ ] Docs and examples updated (including `examples/*.out` if an example changed)
+- [ ] No released `sql/helix--X.Y.Z.sql` edited (upgrade script instead)
+- [ ] Changes privileges, a SECURITY DEFINER function or tenant isolation? Say so in the description
+- [ ] No credentials or private data committed
