@@ -16,8 +16,8 @@ CREATE EXTENSION helix;
 
 -- Single canonical ownership-reassignment script (ADR-0006 decision 1),
 -- not a hand-maintained copy of the same object list -- see
--- sql/post_install_ownership.sql.
-\ir ../../sql/post_install_ownership.sql
+-- sql/helix_post_install_ownership.sql.
+\ir ../../sql/helix_post_install_ownership.sql
 
 GRANT CREATE ON SCHEMA public TO helix_owner;
 ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;

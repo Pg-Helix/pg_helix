@@ -1,4 +1,3 @@
-comment = 'PgHelix: AI-derived values and governed actions for PostgreSQL'
+comment = 'Keep AI-derived values (embeddings, labels) consistent with their source rows'
 default_version = '0.1.0'
-module_pathname = '$libdir/helix'
 relocatable = false

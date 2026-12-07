@@ -8,5 +8,9 @@ mkdir /build && cp -r /src/. /build/ && chown -R postgres /build
 cd /build && make clean >/dev/null && make && make install
 su postgres -c "initdb -D /tmp/pg >/dev/null && pg_ctl -D /tmp/pg -w -o '-k /tmp -c listen_addresses=' start >/dev/null"
 su postgres -c "cd /build && PGHOST=/tmp make installcheck" || { cat /build/regression.diffs 2>/dev/null; exit 1; }
+# Exactly one installable version, 0.1.0 (setup.out checks version() returns it too).
+[ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT count(*) = 1 AND bool_and(version = '0.1.0') FROM pg_available_extension_versions WHERE name = 'helix'\"")" = t ] || { echo "version check failed"; exit 1; }
+# make install ships the post-install ownership script next to the extension.
+test -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql" || { echo "post-install script not installed"; exit 1; }
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-selftest"
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-check"
