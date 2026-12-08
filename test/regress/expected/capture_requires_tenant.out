@@ -1,0 +1,84 @@
+-- A registered table's capture trigger never drops a change silently. A
+-- write from a session whose helix.tenant does not see the registration
+-- (unset, or another tenant) is an error, and so is TRUNCATE, which row
+-- triggers cannot see.
+\set VERBOSITY terse
+CREATE TABLE public.cap_t (id bigint PRIMARY KEY, body text);
+SET helix.tenant = 'cap-tenant';
+SELECT helix_ai.register_source('public', 'cap_t', 'embed-v1', 'rev1', 'pipeline-v1') AS cap_source_id \gset
+INSERT INTO public.cap_t VALUES (1, 'one'), (2, 'two');
+-- No tenant set.
+RESET helix.tenant;
+INSERT INTO public.cap_t VALUES (3, 'three');
+ERROR:  helix: write to public.cap_t with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
+UPDATE public.cap_t SET body = 'uno' WHERE id = 1;
+ERROR:  helix: write to public.cap_t with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
+DELETE FROM public.cap_t WHERE id = 2;
+ERROR:  helix: write to public.cap_t with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
+-- Another tenant.
+SET helix.tenant = 'cap-other-tenant';
+INSERT INTO public.cap_t VALUES (3, 'three');
+ERROR:  helix: write to public.cap_t with helix.tenant 'cap-other-tenant': change not captured; set helix.tenant to the registering tenant
+UPDATE public.cap_t SET body = 'uno' WHERE id = 1;
+ERROR:  helix: write to public.cap_t with helix.tenant 'cap-other-tenant': change not captured; set helix.tenant to the registering tenant
+DELETE FROM public.cap_t WHERE id = 2;
+ERROR:  helix: write to public.cap_t with helix.tenant 'cap-other-tenant': change not captured; set helix.tenant to the registering tenant
+-- TRUNCATE, even from the registering tenant.
+SET helix.tenant = 'cap-tenant';
+TRUNCATE public.cap_t;
+ERROR:  helix: TRUNCATE on public.cap_t is not captured; use DELETE
+-- None of those writes happened.
+SELECT id, body FROM public.cap_t ORDER BY id;
+ id | body 
+----+------
+  1 | one
+  2 | two
+(2 rows)
+
+SELECT count(*) AS jobs FROM helix_ai.job WHERE source_id = :cap_source_id;
+ jobs 
+------
+    2
+(1 row)
+
+-- The registering tenant's writes are captured as before.
+INSERT INTO public.cap_t VALUES (3, 'three');
+UPDATE public.cap_t SET body = 'uno' WHERE id = 1;
+DELETE FROM public.cap_t WHERE id = 2;
+SELECT id, body FROM public.cap_t ORDER BY id;
+ id | body  
+----+-------
+  1 | uno
+  3 | three
+(2 rows)
+
+SELECT source_key, status FROM helix_ai.status WHERE source_id = :cap_source_id ORDER BY source_key;
+ source_key  | status  
+-------------+---------
+ {"id": "1"} | pending
+ {"id": "2"} | deleted
+ {"id": "3"} | pending
+(3 rows)
+
+SELECT count(*) AS jobs FROM helix_ai.job WHERE source_id = :cap_source_id;
+ jobs 
+------
+    4
+(1 row)
+
+-- A second registration on the table adds no second trigger of either kind.
+SELECT helix_ai.register_source('public', 'cap_t', 'embed-v1', 'rev2', 'pipeline-v1') IS NOT NULL AS registered_rev2;
+ registered_rev2 
+-----------------
+ t
+(1 row)
+
+SELECT tgname FROM pg_catalog.pg_trigger
+WHERE tgrelid = 'public.cap_t'::regclass AND NOT tgisinternal ORDER BY tgname;
+        tgname        
+----------------------
+ helix_ai_capture
+ helix_ai_no_truncate
+(2 rows)
+
+\set VERBOSITY default

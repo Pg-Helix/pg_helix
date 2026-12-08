@@ -48,7 +48,8 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
   psql -X -v ON_ERROR_STOP=1 -d yourdb -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql"
   ```
 
-- **Tenant:** every session that registers tables or writes to registered tables must `SET helix.tenant = '...'`. Writes from a session without it are **not captured**: no job is queued and no error is raised.
+- **Tenant:** every session that registers tables or writes to registered tables must `SET helix.tenant = '...'` to the tenant that registered the table. A write to a registered table from a session with no tenant, or with another tenant, fails with `change not captured; set helix.tenant to the registering tenant`, and the change is not made. `TRUNCATE` on a registered table also fails: use `DELETE`.
+- **Workers:** `get_job_input`, `publish_result`, and `claim_job` when it dead-letters a job, set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call in its own transaction (autocommit does this).
 
 ## API
 
@@ -67,7 +68,7 @@ Functions in schema `helix_ai`, from `\df helix_ai.*` on an installed 0.1.0:
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 
-Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`.
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`.
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 

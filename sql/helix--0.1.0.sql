@@ -504,11 +504,33 @@ BEGIN
         END IF;
     END LOOP;
 
+    -- This trigger exists only on registered tables, so seeing no
+    -- registration means row-level security hid it: helix.tenant is unset
+    -- or names another tenant. Fail the write rather than lose the change.
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'helix: write to %.% with helix.tenant %: change not captured; set helix.tenant to the registering tenant',
+            TG_TABLE_SCHEMA, TG_TABLE_NAME,
+            COALESCE(quote_literal(NULLIF(current_setting('helix.tenant', true), '')), '<unset>');
+    END IF;
+
     RETURN COALESCE(NEW, OLD);
 END;
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai._capture_change() FROM PUBLIC;
+
+-- Row triggers do not fire on TRUNCATE, so it would empty a registered
+-- table without tombstoning a single row. Refuse it.
+CREATE FUNCTION helix_ai._reject_truncate() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai
+AS $$
+BEGIN
+    RAISE EXCEPTION 'helix: TRUNCATE on %.% is not captured; use DELETE', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._reject_truncate() FROM PUBLIC;
 
 CREATE FUNCTION helix_ai._ensure_capture_trigger(p_schema name, p_table name)
 RETURNS void
@@ -526,6 +548,18 @@ BEGIN
         EXECUTE format(
             'CREATE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON %I.%I
              FOR EACH ROW EXECUTE FUNCTION helix_ai._capture_change()',
+            p_schema, p_table
+        );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = p_schema AND c.relname = p_table AND t.tgname = 'helix_ai_no_truncate'
+    ) THEN
+        EXECUTE format(
+            'CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %I.%I
+             FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()',
             p_schema, p_table
         );
     END IF;
