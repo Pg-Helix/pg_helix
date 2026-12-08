@@ -49,3 +49,15 @@ SELECT status, value FROM helix_ai.status WHERE source_id = :k3_dl_source_id AND
 -- even though it still presents the epoch it was originally leased at.
 SELECT helix_ai.publish_result(:'job_a_id', :job_a_epoch, :'job_a_digest', :'job_a_model', :'job_a_pipeline', '"from the abandoned worker"');
 SELECT status, value FROM helix_ai.status WHERE source_id = :k3_dl_source_id AND source_key = jsonb_build_object('id', '1');
+
+-- A worker session normally has no helix.tenant. Dead-lettering must still
+-- mark the row 'failed' under row-level security: claim_job takes the
+-- tenant from the job itself.
+INSERT INTO public.k3_dl VALUES (2, 'beta');
+RESET helix.tenant;
+SELECT (helix_ai.claim_job('embed-v1:deadletter-rev', 30, 1)).job_id IS NOT NULL AS claimed_without_tenant;
+UPDATE helix_ai.job SET deadline = now() - interval '1 second'
+WHERE source_id = :k3_dl_source_id AND completed_at IS NULL AND NOT dead_letter;
+SELECT helix_ai.claim_job('embed-v1:deadletter-rev', 30, 1) IS NULL AS dead_lettered_without_tenant;
+SET helix.tenant = 'k3-tenant';
+SELECT status FROM helix_ai.status WHERE source_id = :k3_dl_source_id AND source_key = jsonb_build_object('id', '2');
