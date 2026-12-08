@@ -30,4 +30,4 @@ First release, status testing. Tested on PostgreSQL 16, 17 and 18.
 - A rejected result does not complete its job. The job becomes claimable again when its lease expires, and is dead-lettered after `p_max_attempts` (default 5) claims.
 - Installing needs a superuser, followed by the post-install ownership script.
 - No upgrade scripts yet.
-- Comments in the SQL and tests reference design documents (ADR/RFC numbers) in a repository that is not public.
+- Comments in the SQL and tests reference design documents (ADR/RFC numbers) and repositories that are not public: `helix-atlas`, `helix-foundry`, and `helix-kernel` (this repository's former name).

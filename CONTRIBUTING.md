@@ -3,7 +3,7 @@
 pg_helix has one maintainer. Issues and pull requests are welcome.
 
 - **License.** Contributions are accepted under the PostgreSQL License, the license of this project (inbound = outbound). There is no CLA.
-- **Pull requests.** Branch from `main` and open a pull request. It merges when CI passes: `installcheck (16)`, `installcheck (17)`, `installcheck (18)` and `version-check`.
+- **Pull requests.** Branch from `main` and open a pull request. It merges (squash only) when the required checks pass (`installcheck (16)`, `installcheck (17)`, `installcheck (18)` and `version-check`), the branch is up to date with `main`, and every review conversation is resolved. No approving review is required.
 - **Tests.** Run the same script CI runs, once per PostgreSQL version:
 
   ```sh

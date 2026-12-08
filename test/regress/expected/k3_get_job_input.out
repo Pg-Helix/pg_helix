@@ -97,3 +97,49 @@ SELECT helix_ai.get_job_input(:'stale_job_id', :stale_epoch);
 ERROR:  helix: stale_source: this job's source row has changed since it was issued
 CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 34 at RAISE
 RESET ROLE;
+-- get_job_input and publish_result set helix.tenant to the job's tenant
+-- for the rest of the calling transaction, and no longer (README "Workers").
+RESET helix.tenant;
+SET ROLE helix_worker;
+BEGIN;
+SELECT j.* FROM helix_ai.claim_job('embed-v1:jobinput-rev') AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) IS NOT NULL AS got_input;
+ got_input 
+-----------
+ t
+(1 row)
+
+SELECT current_setting('helix.tenant', true) AS tenant_in_get_job_input_tx;
+ tenant_in_get_job_input_tx 
+----------------------------
+ k3-tenant
+(1 row)
+
+COMMIT;
+SELECT coalesce(nullif(current_setting('helix.tenant', true), ''), '<unset>') AS tenant_after_commit;
+ tenant_after_commit 
+---------------------
+ <unset>
+(1 row)
+
+BEGIN;
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"scope-check"') AS outcome;
+ outcome 
+---------
+ ok
+(1 row)
+
+SELECT current_setting('helix.tenant', true) AS tenant_in_publish_result_tx;
+ tenant_in_publish_result_tx 
+-----------------------------
+ k3-tenant
+(1 row)
+
+COMMIT;
+SELECT coalesce(nullif(current_setting('helix.tenant', true), ''), '<unset>') AS tenant_after_commit;
+ tenant_after_commit 
+---------------------
+ <unset>
+(1 row)
+
+RESET ROLE;

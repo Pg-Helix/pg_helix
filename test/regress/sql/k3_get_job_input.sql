@@ -80,3 +80,20 @@ INSERT INTO public.k3_input VALUES (5, 'replacement-content');
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'stale_job_id', :stale_epoch);
 RESET ROLE;
+
+-- get_job_input and publish_result set helix.tenant to the job's tenant
+-- for the rest of the calling transaction, and no longer (README "Workers").
+RESET helix.tenant;
+SET ROLE helix_worker;
+BEGIN;
+SELECT j.* FROM helix_ai.claim_job('embed-v1:jobinput-rev') AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) IS NOT NULL AS got_input;
+SELECT current_setting('helix.tenant', true) AS tenant_in_get_job_input_tx;
+COMMIT;
+SELECT coalesce(nullif(current_setting('helix.tenant', true), ''), '<unset>') AS tenant_after_commit;
+BEGIN;
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"scope-check"') AS outcome;
+SELECT current_setting('helix.tenant', true) AS tenant_in_publish_result_tx;
+COMMIT;
+SELECT coalesce(nullif(current_setting('helix.tenant', true), ''), '<unset>') AS tenant_after_commit;
+RESET ROLE;
