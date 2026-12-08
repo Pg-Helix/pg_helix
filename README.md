@@ -17,7 +17,7 @@ A worker that stores embeddings in Postgres typically reads a row, calls a model
 
 ## Install from source
 
-You need the PostgreSQL 16+ server development files (`pg_config`) and `make`. Nothing is compiled: the extension is SQL and PL/pgSQL.
+You need `git`, `make` and the PostgreSQL 16+ server development files (`pg_config`). Nothing is compiled: the extension is SQL and PL/pgSQL.
 
 ```sh
 git clone https://github.com/Pg-Helix/pg_helix.git
@@ -34,7 +34,9 @@ createdb helix_quickstart
 psql -X -v ON_ERROR_STOP=1 -d helix_quickstart -f examples/quickstart.sql
 ```
 
-The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), registers a table, and takes a worker through three steps: a late result rejected after the row changed, a successful publish, and a result rejected after the row was deleted. Compare your output with [`examples/quickstart.out`](examples/quickstart.out). CI runs both examples and fails if the output differs.
+The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), registers a table, and takes a worker through three steps: a late result rejected after the row changed, a successful publish, and a result rejected after the row was deleted. Compare your output with [`examples/quickstart.out`](examples/quickstart.out). CI runs both examples and fails if their standard output differs.
+
+`setup.sql` also reaches outside that database: it creates the roles `helix_owner` and `helix_worker`, which exist for the whole cluster, if they don't exist yet. In the scratch database it also grants `CREATE` on schema `public` to `helix_owner` and runs `ALTER DEFAULT PRIVILEGES`, so tables your role creates there later are readable by `helix_owner`.
 
 ## Setup in your own database
 
@@ -53,7 +55,7 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 
 ## API
 
-Functions in schema `helix_ai`, from `\df helix_ai.*` on an installed 0.1.0:
+Functions in schema `helix_ai` in 0.1.0, with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
 
 | Function | Returns | Who can call |
 |---|---|---|
@@ -68,7 +70,7 @@ Functions in schema `helix_ai`, from `\df helix_ai.*` on an installed 0.1.0:
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 
-Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`.
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments.
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 
