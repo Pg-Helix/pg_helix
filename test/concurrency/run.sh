@@ -32,4 +32,22 @@ cc_run_scenario \
     setup_competing_publish.sql session_publish_a.sql session_publish_b.sql check_competing_publish.sql \
     || fail=1
 
+cc_run_scenario \
+    "request_refresh vs concurrent UPDATE: the sidecar keeps the newer digest" \
+    "helix_cc_refresh_$RUN_ID" \
+    setup_refresh_race.sql session_refresh_update.sql session_refresh_call.sql check_refresh_race.sql \
+    || fail=1
+
+cc_run_scenario \
+    "request_refresh vs concurrent DELETE: the key stays deleted" \
+    "helix_cc_refresh_del_$RUN_ID" \
+    setup_refresh_race.sql session_refresh_delete.sql session_refresh_call.sql check_refresh_delete.sql \
+    || fail=1
+
+cc_run_scenario \
+    "request_refresh in REPEATABLE READ vs concurrent UPDATE: serialization failure" \
+    "helix_cc_refresh_rr_$RUN_ID" \
+    setup_refresh_race.sql session_refresh_update.sql session_refresh_call_rr.sql check_refresh_rr.sql \
+    || fail=1
+
 exit $fail
