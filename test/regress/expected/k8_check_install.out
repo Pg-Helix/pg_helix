@@ -29,7 +29,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 130 at PERFORM
 ALTER TABLE public.k8_docs ENABLE TRIGGER helix_ai_capture;
 -- A trigger with helix's name that calls something else.
 CREATE FUNCTION public.k8_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -46,7 +46,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs calls another function
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 130 at PERFORM
 DROP TRIGGER helix_ai_capture ON public.k8_docs;
 SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
  registered_again 
@@ -98,9 +98,12 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_pt_1 is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 130 at PERFORM
 ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
+-- (Created with the schema-change guard off: it guards new partitions.)
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
 CREATE TABLE public.k8_pt_2 PARTITION OF public.k8_pt FOR VALUES FROM (10) TO (20);
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
                                                         problem                                                        
 -----------------------------------------------------------------------------------------------------------------------
@@ -157,14 +160,14 @@ SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'helix_ai is own
 (1 row)
 
 ROLLBACK;
--- The owner with no tenant set sees no registrations, and says so.
+-- The owner sees every tenant's registrations, with or without a tenant
+-- set, so it has no such note to make.
 SET ROLE helix_owner;
 RESET helix.tenant;
 SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'registered tables%';
-                                                                     problem                                                                      
---------------------------------------------------------------------------------------------------------------------------------------------------
- registered tables were not checked: helix.tenant is not set, and row-level security hides every registration from a role that is not a superuser
-(1 row)
+ problem 
+---------
+(0 rows)
 
 RESET ROLE;
 SET helix.tenant = 'k4-tenant';

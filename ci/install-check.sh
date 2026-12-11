@@ -38,6 +38,14 @@ dropdb --if-exists helix_dump_src
 dropdb --if-exists helix_dump_dst
 createdb helix_dump_src
 $PSQL -d helix_dump_src -f examples/quickstart.sql > /dev/null
+# A registered partitioned table too: its partitions and triggers are
+# restored around the schema-change guard's event triggers.
+$PSQL -d helix_dump_src -c "SET helix.tenant = 'demo';
+    CREATE TABLE public.parts (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+    CREATE TABLE public.parts_1 PARTITION OF public.parts FOR VALUES FROM (0) TO (100);
+    SELECT helix_ai.register_source('public', 'parts', 'embed-demo', 'rev1', 'pipeline-v1');
+    CREATE TABLE public.parts_2 PARTITION OF public.parts FOR VALUES FROM (100) TO (200);
+    INSERT INTO public.parts VALUES (1, 'a'), (150, 'b');" > /dev/null
 before=$(counts helix_dump_src)
 pg_dump -Fc -d helix_dump_src -f "$tmp/helix.dump"
 createdb helix_dump_dst
@@ -59,6 +67,10 @@ captured=$(psql -X -At -d helix_dump_dst -c "SELECT dv.status || ' ' || (SELECT 
 newid=$(psql -X -q -At -d helix_dump_dst -c "CREATE TABLE public.docs2 (id int PRIMARY KEY); SET helix.tenant = 'demo';
     SELECT helix_ai.register_source('public', 'docs2', 'embed-demo', 'rev1', 'pipeline-v1') > (SELECT max(id) FROM helix_ai.source WHERE table_name = 'docs')")
 [ "$newid" = "t" ] || fail "a new registration after the restore reused a restored id"
+guards=$(psql -X -At -d helix_dump_dst -c "SELECT count(*) FROM pg_trigger WHERE tgname = 'helix_ai_no_truncate'
+    AND tgrelid IN ('public.parts'::regclass, 'public.parts_1'::regclass, 'public.parts_2'::regclass)")
+[ "$guards" = "3" ] || fail "restored partitioned table has $guards TRUNCATE guards, not 3"
+$PSQL -d helix_dump_dst -c "SET helix.tenant = 'demo'; INSERT INTO public.parts VALUES (160, 'c')"
 dropdb helix_dump_src
 dropdb helix_dump_dst
 echo "dump/restore ok: $after kept, ownership reported then fixed, capture works"

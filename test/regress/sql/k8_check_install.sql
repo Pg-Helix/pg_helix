@@ -41,7 +41,10 @@ ALTER TABLE public.k8_pt_1 DISABLE TRIGGER helix_ai_capture;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
 SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1');
 ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
+-- (Created with the schema-change guard off: it guards new partitions.)
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
 CREATE TABLE public.k8_pt_2 PARTITION OF public.k8_pt FOR VALUES FROM (10) TO (20);
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
 SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
@@ -67,7 +70,8 @@ ALTER ROLE helix_owner BYPASSRLS;
 SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'helix_ai is owned%';
 ROLLBACK;
 
--- The owner with no tenant set sees no registrations, and says so.
+-- The owner sees every tenant's registrations, with or without a tenant
+-- set, so it has no such note to make.
 SET ROLE helix_owner;
 RESET helix.tenant;
 SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'registered tables%';

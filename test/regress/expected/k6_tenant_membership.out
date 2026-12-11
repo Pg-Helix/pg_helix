@@ -28,14 +28,12 @@ SELECT helix_ai.request_refresh(:k6_b_source_id, '{"id": 1}');
 ERROR:  helix: role k6_app is not a member of tenant 'k6-b'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-SQL statement "SELECT helix_ai._tenant()"
-PL/pgSQL function request_refresh(bigint,jsonb) line 14 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 15 at assignment
 INSERT INTO public.k6_b_docs VALUES (2, 'b2');
 ERROR:  helix: role k6_app is not a member of tenant 'k6-b'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-SQL statement "SELECT helix_ai._tenant()"
-PL/pgSQL function _capture_change() line 15 at PERFORM
+PL/pgSQL function _capture_change() line 16 at assignment
 SELECT count(*) AS sources_seen FROM helix_ai.source;
  sources_seen 
 --------------
