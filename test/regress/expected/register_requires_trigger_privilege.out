@@ -11,7 +11,7 @@ SET ROLE helix_test_registrar;
 -- No privilege whatsoever on owned_by_other: rejected.
 SELECT helix_ai.register_source('public', 'owned_by_other', 'embed-v1', 'registrar-rev', 'pipeline-v1');
 ERROR:  helix: insufficient privilege on public.owned_by_other to register it (TRIGGER privilege required)
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 44 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 30 at RAISE
 RESET ROLE;
 GRANT TRIGGER ON public.owned_by_other TO helix_test_registrar;
 GRANT SELECT, INSERT ON public.owned_by_other TO helix_test_registrar;

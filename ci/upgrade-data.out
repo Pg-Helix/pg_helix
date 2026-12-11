@@ -1,0 +1,148 @@
+\set ON_ERROR_STOP 1
+GRANT CREATE ON SCHEMA public TO helix_owner;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+SET helix.tenant = 'up';
+-- Integer keys: row 1 published, row 2 refreshed with a numeric key (a
+-- second identity in 0.1.0), row 3 deleted.
+CREATE TABLE public.up_docs (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_docs', 'up-model', 'rev1', 'pipeline-v1') AS docs_id \gset
+INSERT INTO public.up_docs VALUES (1, 'one');
+INSERT INTO public.up_docs VALUES (2, 'two');
+INSERT INTO public.up_docs VALUES (3, 'three');
+SELECT j.* FROM helix_ai.claim_job('up-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"v1"') AS publish_row_1;
+ publish_row_1 
+---------------
+ ok
+(1 row)
+
+SELECT helix_ai.request_refresh(:docs_id, '{"id": 2}') IS NOT NULL AS refreshed_with_numeric_key;
+ refreshed_with_numeric_key 
+----------------------------
+ t
+(1 row)
+
+DELETE FROM public.up_docs WHERE id = 3;
+-- timestamptz keys: row a published in UTC; then, from another time zone,
+-- row b inserted and row a deleted (the delete tombstoned a second key and
+-- left a's value 'ready').
+CREATE TABLE public.up_events (ts timestamptz PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_events', 'up-tz-model', 'rev1', 'pipeline-v1') AS events_id \gset
+SET TimeZone = 'UTC';
+INSERT INTO public.up_events VALUES ('2026-01-01 00:00:00+00', 'a');
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"a"') AS publish_row_a;
+ publish_row_a 
+---------------
+ ok
+(1 row)
+
+SET TimeZone = 'Asia/Karachi';
+INSERT INTO public.up_events VALUES ('2026-01-02 00:00:00+00', 'b');
+DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
+RESET TimeZone;
+-- State before the upgrade.
+SELECT s.table_name, dv.source_key, dv.status, dv.value
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+ORDER BY 1, 2::text;
+ table_name |            source_key            | status  | value 
+------------+----------------------------------+---------+-------
+ up_docs    | {"id": "2"}                      | pending | 
+ up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": 2}                        | pending | 
+ up_docs    | {"id": "3"}                      | deleted | 
+ up_events  | {"ts": "2026-01-01 00:00:00+00"} | ready   | "a"
+ up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
+ up_events  | {"ts": "2026-01-01 05:00:00+05"} | deleted | 
+(7 rows)
+
+SELECT s.table_name, j.source_key
+FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
+WHERE j.completed_at IS NULL AND NOT j.dead_letter
+ORDER BY 1, 2::text;
+ table_name |            source_key            
+------------+----------------------------------
+ up_docs    | {"id": "2"}
+ up_docs    | {"id": "3"}
+ up_docs    | {"id": 2}
+ up_events  | {"ts": "2026-01-02 05:00:00+05"}
+(4 rows)
+
+\set ON_ERROR_STOP 1
+SELECT helix_ai.version();
+ version 
+---------
+ 0.2.0
+(1 row)
+
+SELECT s.table_name, dv.source_key, dv.status, dv.value
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+ORDER BY 1, 2::text;
+ table_name |            source_key            | status  | value 
+------------+----------------------------------+---------+-------
+ up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": "2"}                      | pending | 
+ up_docs    | {"id": "3"}                      | deleted | 
+ up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
+ up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
+(5 rows)
+
+SELECT s.table_name, j.source_key
+FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
+WHERE j.completed_at IS NULL AND NOT j.dead_letter
+ORDER BY 1, 2::text;
+ table_name |            source_key            
+------------+----------------------------------
+ up_docs    | {"id": "2"}
+ up_events  | {"ts": "2026-01-02 00:00:00+00"}
+(2 rows)
+
+-- A worker in yet another time zone reads and publishes the migrated job.
+SET TimeZone = 'America/New_York';
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+                      input                       
+--------------------------------------------------
+ {"ts": "2026-01-02T00:00:00+00:00", "body": "b"}
+(1 row)
+
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"b"') AS publish_row_b;
+ publish_row_b 
+---------------
+ ok
+(1 row)
+
+-- The views join on the canonical key from any session.
+SELECT ts, body, ai_status, ai_value FROM public.up_events_ai ORDER BY ts;
+           ts           | body | ai_status | ai_value 
+------------------------+------+-----------+----------
+ 2026-01-01 19:00:00-05 | b    | ready     | "b"
+(1 row)
+
+SELECT id, body, ai_status, ai_value FROM public.up_docs_ai ORDER BY id;
+ id | body | ai_status | ai_value 
+----+------+-----------+----------
+  1 | one  | ready     | "v1"
+  2 | two  | pending   | 
+(2 rows)
+
+RESET TimeZone;
+-- The views were replaced in place: still not extension members, still
+-- readable by PUBLIC.
+SELECT count(*) AS views_in_extension
+FROM pg_depend
+WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND classid = 'pg_class'::regclass
+  AND objid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass);
+ views_in_extension 
+--------------------
+                  0
+(1 row)
+
+SELECT relname, pg_get_userbyid(relowner) AS owner, has_table_privilege('public', oid, 'SELECT') AS public_can_select
+FROM pg_class WHERE oid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass) ORDER BY 1;
+   relname    |    owner    | public_can_select 
+--------------+-------------+-------------------
+ up_docs_ai   | helix_owner | t
+ up_events_ai | helix_owner | t
+(2 rows)
+

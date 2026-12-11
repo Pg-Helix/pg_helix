@@ -10,3 +10,543 @@ CREATE OR REPLACE FUNCTION helix_ai.version() RETURNS text LANGUAGE sql IMMUTABL
 -- pg_helix#17: internal helpers, missed by 0.1.0's REVOKEs.
 REVOKE ALL ON FUNCTION helix_ai._source_key_expr(name[], name) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._row_key_jsonb(name[], record) FROM PUBLIC;
+
+-- Session-independent keys and digests (R1, R2, R4 of the 0.1.0 review).
+-- Function definitions below are copied verbatim from helix--0.2.0.sql;
+-- ci/upgrade-check.sh fails if they drift.
+
+CREATE FUNCTION helix_ai._canon_text(anyelement)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$ SELECT $1::text $$;
+
+REVOKE ALL ON FUNCTION helix_ai._canon_text(anyelement) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai._canon_text(anyelement) TO PUBLIC;
+
+CREATE FUNCTION helix_ai._caller()
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text ELSE current_setting('role') END $$;
+
+REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
+
+CREATE FUNCTION helix_ai._canon_key(p_relid oid, p_key_columns name[], p_key jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_expr text;
+    v_key  jsonb;
+BEGIN
+    IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+    IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(p_key) AS k)
+       IS DISTINCT FROM (SELECT array_agg(c::text ORDER BY c::text) FROM unnest(p_key_columns) AS c) THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+
+    SELECT 'SELECT jsonb_build_object(' || string_agg(
+               format('%L, (($1 ->> %L)::%s)::text', a.attname, a.attname, format_type(a.atttypid, a.atttypmod)),
+               ', ' ORDER BY k.ord) || ')'
+    INTO v_expr
+    FROM unnest(p_key_columns) WITH ORDINALITY AS k(col, ord)
+    JOIN pg_attribute a ON a.attrelid = p_relid AND a.attname = k.col AND NOT a.attisdropped;
+
+    EXECUTE v_expr INTO v_key USING p_key;
+    RETURN v_key;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._canon_key(oid, name[], jsonb) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION helix_ai._source_key_expr(key_columns name[], alias name)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SET search_path = pg_catalog
+AS $$
+    SELECT 'jsonb_build_object(' || string_agg(format('%L, helix_ai._canon_text(%I.%I)', col, alias, col), ', ') || ')'
+    FROM unnest(key_columns) AS col;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai._row_key_jsonb(key_columns name[], row_value record)
+RETURNS jsonb
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_key jsonb := '{}'::jsonb;
+    v_col name;
+    v_val text;
+BEGIN
+    FOREACH v_col IN ARRAY key_columns LOOP
+        EXECUTE format('SELECT ($1).%I::text', v_col) INTO v_val USING row_value;
+        v_key := v_key || jsonb_build_object(v_col, v_val);
+    END LOOP;
+    RETURN v_key;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai._capture_change() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_old_key    jsonb;
+    v_new_key    jsonb;
+    v_digest     text;
+    v_generation bigint;
+BEGIN
+    FOR v_source IN
+        SELECT * FROM helix_ai.source
+        WHERE schema_name = TG_TABLE_SCHEMA::name AND table_name = TG_TABLE_NAME::name
+    LOOP
+        IF TG_OP = 'DELETE' THEN
+            v_old_key := helix_ai._row_key_jsonb(v_source.key_columns, OLD);
+            -- Tombstone: publish_result rejects any later write to this key
+            -- (status = 'deleted'), so a worker already in flight when the
+            -- delete commits cannot resurrect it.
+            PERFORM helix_ai._tombstone_key(v_source.id, v_source.tenant, v_old_key);
+            CONTINUE;
+        END IF;
+
+        v_new_key := helix_ai._row_key_jsonb(v_source.key_columns, NEW);
+
+        IF TG_OP = 'UPDATE' THEN
+            v_old_key := helix_ai._row_key_jsonb(v_source.key_columns, OLD);
+            IF v_old_key IS DISTINCT FROM v_new_key THEN
+                PERFORM helix_ai._tombstone_key(v_source.id, v_source.tenant, v_old_key);
+            END IF;
+        END IF;
+
+        v_digest := md5(NEW::text);
+
+        INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest, generation)
+        VALUES (v_source.id, v_source.tenant, v_new_key, 'pending', v_digest, 1)
+        ON CONFLICT (source_id, source_key) DO UPDATE
+            SET status = CASE
+                    -- Reactivating a tombstoned key is always treated as a
+                    -- change needing (re)processing, regardless of digest:
+                    -- see the generation bump below for why digest equality
+                    -- alone can't be trusted here.
+                    WHEN helix_ai.derived_value.status = 'deleted' THEN 'pending'::helix_ai.pseudo_column_status
+                    WHEN helix_ai.derived_value.source_digest IS DISTINCT FROM EXCLUDED.source_digest THEN
+                        CASE WHEN helix_ai.derived_value.status = 'ready' THEN 'stale'::helix_ai.pseudo_column_status ELSE 'pending'::helix_ai.pseudo_column_status END
+                    ELSE helix_ai.derived_value.status
+                END,
+                source_digest = EXCLUDED.source_digest,
+                -- Row-incarnation fence (ADR-0006 decision 3): bump
+                -- generation only when reactivating out of 'deleted', so a
+                -- job frozen against the pre-delete incarnation can never
+                -- CAS-publish against this one even if the digest happens
+                -- to match again (delete, then an identical reinsert).
+                generation = CASE WHEN helix_ai.derived_value.status = 'deleted' THEN helix_ai.derived_value.generation + 1 ELSE helix_ai.derived_value.generation END
+        RETURNING generation INTO v_generation;
+
+        -- Enqueue only when something actually needs (re)processing: first
+        -- time seen, the digest just changed, or the key just reactivated.
+        -- A row already 'pending' with the same digest/generation can still
+        -- pick up a second job here (no dedup against outstanding jobs) --
+        -- acceptable per RFC-0003's "duplicate delivery is harmless", which
+        -- publish_result's CAS makes true rather than this trying to
+        -- prevent duplicates from existing in the first place.
+        IF NOT EXISTS (
+            SELECT 1 FROM helix_ai.derived_value
+            WHERE source_id = v_source.id AND source_key = v_new_key
+              AND status = 'ready' AND source_digest = v_digest AND generation = v_generation
+        ) THEN
+            INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
+            VALUES (v_source.tenant, v_source.id, v_new_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version);
+        END IF;
+    END LOOP;
+
+    -- This trigger exists only on registered tables, so seeing no
+    -- registration means row-level security hid it: helix.tenant is unset
+    -- or names another tenant. Fail the write rather than lose the change.
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'helix: write to %.% with helix.tenant %: change not captured; set helix.tenant to the registering tenant',
+            TG_TABLE_SCHEMA, TG_TABLE_NAME,
+            COALESCE(quote_literal(NULLIF(current_setting('helix.tenant', true), '')), '<unset>');
+    END IF;
+
+    RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai.register_source(
+    p_schema           name,
+    p_table            name,
+    p_model_id         text,
+    p_model_revision   text,
+    p_pipeline_version text,
+    p_dims             integer DEFAULT NULL,
+    p_metric           text DEFAULT NULL
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_tenant      text;
+    v_relid       oid;
+    v_key_columns name[];
+    v_id          bigint;
+    v_existing    helix_ai.source%ROWTYPE;
+BEGIN
+    v_tenant := current_setting('helix.tenant', true);
+    IF v_tenant IS NULL OR v_tenant = '' THEN
+        RAISE EXCEPTION 'helix: helix.tenant is not set for this session; register_source needs a tenant context';
+    END IF;
+
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = p_schema AND c.relname = p_table AND c.relkind IN ('r', 'p');
+
+    IF v_relid IS NULL THEN
+        RAISE EXCEPTION 'helix: relation %.% not found', p_schema, p_table;
+    END IF;
+
+    -- ADR-0006 decision 2 (helix-atlas): register_source stays
+    -- PUBLIC-executable, but a caller may only ask it to create a trigger
+    -- and enriched view on a table the caller could already create a
+    -- trigger on themselves -- otherwise this SECURITY DEFINER function
+    -- would let any role attach a trigger to, and create a derived view
+    -- over, any table in the database regardless of ownership.
+    IF NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'TRIGGER') THEN
+        RAISE EXCEPTION 'helix: insufficient privilege on %.% to register it (TRIGGER privilege required)', p_schema, p_table;
+    END IF;
+
+    SELECT array_agg(a.attname ORDER BY k.ord) INTO v_key_columns
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+    WHERE con.conrelid = v_relid AND con.contype = 'p';
+
+    IF v_key_columns IS NULL OR array_length(v_key_columns, 1) = 0 THEN
+        RAISE EXCEPTION 'helix: table %.% has no primary key; register_source requires a stable row key', p_schema, p_table;
+    END IF;
+
+    -- Idempotent under a concurrent duplicate call for the exact same
+    -- binding: ON CONFLICT DO NOTHING + a fallback SELECT, rather than
+    -- letting the unique_violation propagate. A caller that catches that
+    -- error and immediately re-queries in the SAME transaction would hit
+    -- "current transaction is aborted" instead of finding the row --
+    -- fixed here, once, for every caller, rather than requiring a
+    -- SAVEPOINT in each one.
+    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version)
+    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version)
+    ON CONFLICT (tenant, schema_name, table_name, model_id, model_revision, pipeline_version) DO NOTHING
+    RETURNING id INTO v_id;
+
+    IF v_id IS NULL THEN
+        -- Same binding already registered: return it, but only if the
+        -- call agrees with what is stored. A repeat call with different
+        -- dims/metric (or a changed primary key) must not silently get
+        -- the old binding back.
+        SELECT * INTO v_existing FROM helix_ai.source
+        WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table
+          AND model_id = p_model_id AND model_revision = p_model_revision AND pipeline_version = p_pipeline_version;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'helix: register_source for %.% conflicted with an existing binding that is not visible; retry', p_schema, p_table;
+        END IF;
+        IF (v_existing.dims, v_existing.metric, v_existing.key_columns) IS DISTINCT FROM (p_dims, p_metric, v_key_columns) THEN
+            RAISE EXCEPTION 'helix: %.% is already registered for this model/revision/pipeline with different dims, metric or key columns',
+                p_schema, p_table;
+        END IF;
+        v_id := v_existing.id;
+    ELSIF NOT EXISTS (SELECT 1 FROM helix_ai.source
+                      WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table AND id <> v_id) THEN
+        -- First binding for this table in this tenant: it owns <table>_ai.
+        PERFORM helix_ai._create_enriched_view(v_id);
+    END IF;
+
+    PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);
+
+    RETURN v_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai.request_refresh(p_source_id bigint, p_source_key jsonb)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_relid      oid;
+    v_key        jsonb;
+    v_digest     text;
+    v_generation bigint;
+    v_job_id     uuid;
+    v_col        name;
+    v_conds      text[] := '{}';
+BEGIN
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
+    IF v_source.id IS NULL THEN
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name;
+
+    IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
+        RAISE EXCEPTION 'helix: insufficient privilege on source % to request a refresh', p_source_id;
+    END IF;
+
+    -- From here on only the canonical key is used, never the caller's
+    -- jsonb: {"id": 1} and {"id": "1"} must not become two identities for
+    -- one row (0.1.0 stored the caller's form, so a later DELETE, which
+    -- tombstones the trigger's form, missed it).
+    v_key := helix_ai._canon_key(v_relid, v_source.key_columns, p_source_key);
+
+    IF EXISTS (
+        SELECT 1 FROM helix_ai.derived_value
+        WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
+    ) THEN
+        RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
+    END IF;
+
+    FOREACH v_col IN ARRAY v_source.key_columns LOOP
+        v_conds := v_conds || format('%I = %L', v_col, v_key ->> v_col);
+    END LOOP;
+
+    EXECUTE format('SELECT md5(t::text) FROM %I.%I AS t WHERE %s',
+        v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
+    INTO v_digest;
+
+    IF v_digest IS NULL THEN
+        RAISE EXCEPTION 'helix: no row matching % in %.%', v_key, v_source.schema_name, v_source.table_name;
+    END IF;
+
+    -- Already confirmed not 'deleted' above, so this never needs the
+    -- reactivation generation-bump _capture_change's upsert does; the
+    -- generation this key is already at is what the new job freezes.
+    INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
+    VALUES (v_source.id, v_source.tenant, v_key, 'pending', v_digest)
+    ON CONFLICT (source_id, source_key) DO UPDATE
+        SET status = 'pending', source_digest = v_digest
+    RETURNING generation INTO v_generation;
+
+    INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
+    VALUES (v_source.tenant, v_source.id, v_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version)
+    RETURNING job_id INTO v_job_id;
+
+    RETURN v_job_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai.get_job_input(p_job_id uuid, p_lease_epoch integer)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_job        helix_ai.job%ROWTYPE;
+    v_source     helix_ai.source%ROWTYPE;
+    v_dv_status  helix_ai.pseudo_column_status;
+    v_generation bigint;
+    v_col        name;
+    v_conds      text[] := '{}';
+    v_input      jsonb;
+    v_digest     text;
+BEGIN
+    -- Job ids are random (gen_random_uuid()); deliberately not interpolated
+    -- into these messages, same as publish_result's own errors -- a
+    -- message that echoed it could never match a fixed expected-output
+    -- fixture across runs.
+    SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
+    IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
+       OR v_job.job_id IS NULL OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
+       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch THEN
+        RAISE EXCEPTION 'helix: lease_invalid: job is not currently leased at epoch %', p_lease_epoch;
+    END IF;
+
+    PERFORM set_config('helix.tenant', v_job.tenant, true);
+
+    -- Lock the sidecar row for this key so a concurrent delete/reinsert
+    -- (which tombstones, then reactivates with a bumped generation) can't
+    -- commit between this check and the base-table read below.
+    SELECT status, generation INTO v_dv_status, v_generation
+    FROM helix_ai.derived_value
+    WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+    FOR SHARE;
+
+    IF v_dv_status IS NULL OR v_dv_status = 'deleted' OR v_generation <> v_job.source_generation THEN
+        RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
+    END IF;
+
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
+
+    FOREACH v_col IN ARRAY v_source.key_columns LOOP
+        v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);
+    END LOOP;
+
+    EXECUTE format('SELECT to_jsonb(t), md5(t::text) FROM %I.%I AS t WHERE %s',
+        v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
+    INTO v_input, v_digest;
+
+    -- Defense in depth beyond the generation check above: an in-place
+    -- UPDATE that doesn't change the key or go through a delete bumps no
+    -- generation, but does change the digest -- the same staleness
+    -- publish_result's CAS already rejects at write time, checked here
+    -- too so a read can't hand out content a write could never have
+    -- published against this job.
+    IF v_input IS NULL OR v_digest IS DISTINCT FROM v_job.source_digest THEN
+        RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
+    END IF;
+
+    IF pg_column_size(v_input) > 1048576 THEN
+        RAISE EXCEPTION 'helix: input_too_large: source row for this job exceeds the 1 MiB bound';
+    END IF;
+
+    RETURN v_input;
+END;
+$$;
+
+-- Data: re-encode every stored key and digest canonically. 0.1.0 built
+-- them in whatever session settings the writer happened to have, and
+-- request_refresh stored the caller's own jsonb, so one row could have
+-- several keys and its digest could match no current reader. Runs once,
+-- as the superuser running ALTER EXTENSION (row-level security does not
+-- apply), under the canonical settings.
+--   - Each stored key is parsed as its columns' types and printed back
+--     canonically. Keys that collapse to the same canonical key are merged:
+--     the best status wins (ready > stale > pending > failed > deleted),
+--     with the highest generation of the group.
+--   - The result is checked against the table as it is now: a key with no
+--     row becomes 'deleted' (value cleared); a live key gets the row's
+--     canonical digest ('ready' stays ready; 'deleted' becomes 'pending'
+--     with a new generation, as on any reactivation).
+--   - A key that does not parse as its columns' types matches no row: it
+--     is marked 'deleted'.
+--   - Open jobs were issued against old keys and digests and can never
+--     publish: they are closed, and one new job is queued per pending or
+--     stale row.
+--   - Each <table>_ai view is re-pointed at the canonical join (see
+--     _canon_text), keeping its owner, grants and dependent objects.
+CREATE FUNCTION helix_ai._upgrade_0_2_0() RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    s        helix_ai.source%ROWTYPE;
+    r        record;
+    v_relid  oid;
+    v_valid  text;
+    v_canon  text;
+    v_rowkey text;
+    v_view   regclass;
+    v_sql    text;
+BEGIN
+    FOR s IN SELECT * FROM helix_ai.source ORDER BY id LOOP
+        SELECT c.oid INTO v_relid
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = s.schema_name AND c.relname = s.table_name;
+        IF v_relid IS NULL THEN
+            CONTINUE;  -- registered table no longer exists: nothing to compare against
+        END IF;
+
+        SELECT string_agg(format('pg_input_is_valid(dv.source_key ->> %L, %L)', a.attname, format_type(a.atttypid, a.atttypmod)), ' AND ' ORDER BY k.ord),
+               'jsonb_build_object(' || string_agg(format('%L, ((dv.source_key ->> %L)::%s)::text', a.attname, a.attname, format_type(a.atttypid, a.atttypmod)), ', ' ORDER BY k.ord) || ')',
+               'jsonb_build_object(' || string_agg(format('%L, (t.%I)::text', a.attname, a.attname), ', ' ORDER BY k.ord) || ')'
+        INTO v_valid, v_canon, v_rowkey
+        FROM unnest(s.key_columns) WITH ORDINALITY AS k(col, ord)
+        JOIN pg_attribute a ON a.attrelid = v_relid AND a.attname = k.col AND NOT a.attisdropped;
+
+        -- rn > 1 rows come first, so a duplicate is deleted before the
+        -- group's kept row takes over the canonical key.
+        FOR r IN EXECUTE format(
+            'WITH m AS (
+                 SELECT dv.source_key AS old_key, dv.status, dv.generation,
+                        CASE WHEN %s THEN %s END AS new_key
+                 FROM helix_ai.derived_value dv WHERE dv.source_id = $1),
+             cur AS (SELECT %s AS k, md5(t::text) AS d FROM %I.%I AS t)
+             SELECT m.old_key, m.new_key, m.status, cur.d AS cur_digest, cur.k IS NOT NULL AS live,
+                    row_number() OVER w AS rn, max(m.generation) OVER w AS max_gen
+             FROM m LEFT JOIN cur ON cur.k = m.new_key
+             WINDOW w AS (PARTITION BY coalesce(m.new_key, m.old_key)
+                          ORDER BY CASE m.status WHEN ''ready'' THEN 1 WHEN ''stale'' THEN 2 WHEN ''pending'' THEN 3
+                                                 WHEN ''failed'' THEN 4 ELSE 5 END, m.old_key::text
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+             ORDER BY rn DESC',
+            v_valid, v_canon, v_rowkey, s.schema_name, s.table_name)
+        USING s.id
+        LOOP
+            IF r.rn > 1 THEN
+                DELETE FROM helix_ai.derived_value WHERE source_id = s.id AND source_key = r.old_key;
+            ELSE
+                UPDATE helix_ai.derived_value
+                SET source_key    = coalesce(r.new_key, r.old_key),
+                    status        = CASE WHEN NOT r.live THEN 'deleted'
+                                         WHEN r.status = 'deleted' THEN 'pending'
+                                         ELSE r.status END,
+                    value         = CASE WHEN r.live THEN value END,
+                    source_digest = CASE WHEN r.live THEN r.cur_digest END,
+                    generated_at  = CASE WHEN r.live THEN generated_at ELSE now() END,
+                    generation    = CASE WHEN r.live AND r.status = 'deleted' THEN r.max_gen + 1 ELSE r.max_gen END
+                WHERE source_id = s.id AND source_key = r.old_key;
+            END IF;
+        END LOOP;
+
+        UPDATE helix_ai.job SET completed_at = now()
+        WHERE source_id = s.id AND completed_at IS NULL AND NOT dead_letter;
+
+        INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
+        SELECT s.tenant, s.id, dv.source_key, dv.source_digest, dv.generation, s.model_id || ':' || s.model_revision, s.pipeline_version
+        FROM helix_ai.derived_value dv
+        WHERE dv.source_id = s.id AND dv.status IN ('pending', 'stale')
+        ORDER BY dv.source_key;
+    END LOOP;
+
+    -- Views: one per registered table, owned by its first binding (see
+    -- _create_enriched_view). Not extension members, and an extension
+    -- script may not CREATE OR REPLACE a non-member, so each one joins the
+    -- extension just long enough to be replaced.
+    FOR s IN SELECT DISTINCT ON (schema_name, table_name) * FROM helix_ai.source ORDER BY schema_name, table_name, id LOOP
+        v_view := to_regclass(format('%I.%I', s.schema_name, s.table_name || '_ai'));
+        CONTINUE WHEN v_view IS NULL;
+        v_sql := format(
+            'CREATE OR REPLACE VIEW %I.%I WITH (security_invoker = true) AS
+             SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
+             FROM %I.%I AS src
+             LEFT JOIN helix_ai.derived_value dv
+               ON dv.source_id = %L AND %s',
+            s.schema_name, s.table_name || '_ai',
+            s.schema_name, s.table_name,
+            s.id,
+            helix_ai._source_key_expr(s.key_columns, 'src') || ' = dv.source_key');
+        BEGIN
+            EXECUTE format('ALTER EXTENSION helix ADD VIEW %s', v_view);
+            EXECUTE v_sql;
+            EXECUTE format('ALTER EXTENSION helix DROP VIEW %s', v_view);
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION 'helix upgrade: could not update view %: %', v_view, SQLERRM
+                USING HINT = 'If the table''s columns changed since it was registered, CREATE OR REPLACE cannot keep the view''s column order. Recreate the view by hand with the same definition and the join helix_ai._source_key_expr now builds, then run the upgrade again.';
+        END;
+    END LOOP;
+END;
+$$;
+
+SELECT helix_ai._upgrade_0_2_0();
+DROP FUNCTION helix_ai._upgrade_0_2_0();

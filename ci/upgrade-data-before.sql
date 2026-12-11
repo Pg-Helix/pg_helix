@@ -1,0 +1,43 @@
+-- Seeds a 0.1.0 install with the states the 0.2.0 upgrade must repair.
+-- Run by ci/upgrade-check.sh as a superuser; its output, followed by
+-- upgrade-data-after.sql's, must equal ci/upgrade-data.out.
+\set ECHO all
+\set ON_ERROR_STOP 1
+GRANT CREATE ON SCHEMA public TO helix_owner;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+SET helix.tenant = 'up';
+
+-- Integer keys: row 1 published, row 2 refreshed with a numeric key (a
+-- second identity in 0.1.0), row 3 deleted.
+CREATE TABLE public.up_docs (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_docs', 'up-model', 'rev1', 'pipeline-v1') AS docs_id \gset
+INSERT INTO public.up_docs VALUES (1, 'one');
+INSERT INTO public.up_docs VALUES (2, 'two');
+INSERT INTO public.up_docs VALUES (3, 'three');
+SELECT j.* FROM helix_ai.claim_job('up-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"v1"') AS publish_row_1;
+SELECT helix_ai.request_refresh(:docs_id, '{"id": 2}') IS NOT NULL AS refreshed_with_numeric_key;
+DELETE FROM public.up_docs WHERE id = 3;
+
+-- timestamptz keys: row a published in UTC; then, from another time zone,
+-- row b inserted and row a deleted (the delete tombstoned a second key and
+-- left a's value 'ready').
+CREATE TABLE public.up_events (ts timestamptz PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_events', 'up-tz-model', 'rev1', 'pipeline-v1') AS events_id \gset
+SET TimeZone = 'UTC';
+INSERT INTO public.up_events VALUES ('2026-01-01 00:00:00+00', 'a');
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"a"') AS publish_row_a;
+SET TimeZone = 'Asia/Karachi';
+INSERT INTO public.up_events VALUES ('2026-01-02 00:00:00+00', 'b');
+DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
+RESET TimeZone;
+
+-- State before the upgrade.
+SELECT s.table_name, dv.source_key, dv.status, dv.value
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+ORDER BY 1, 2::text;
+SELECT s.table_name, j.source_key
+FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
+WHERE j.completed_at IS NULL AND NOT j.dead_letter
+ORDER BY 1, 2::text;

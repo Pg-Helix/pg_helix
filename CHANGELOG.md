@@ -6,10 +6,24 @@
 
 - Upgrade path from 0.1.0: run `ALTER EXTENSION helix UPDATE TO '0.2.0'` as a superuser, then run the post-install ownership script again. CI checks that an install upgraded this way matches a fresh 0.2.0 install in every catalog entry it lists (`ci/catalog.sql`: functions, tables, columns, views, indexes, constraints, policies, enum labels, owners, privileges and `pg_init_privs`).
 
+### Changed
+
+- Row keys, row digests and the row a worker receives from `get_job_input` are built under fixed settings (`TimeZone` UTC, `DateStyle` ISO, `IntervalStyle` postgres, `extra_float_digits` 3, `bytea_output` hex, `lc_monetary` C), whatever the session's own settings. A worker's input shows timestamps in UTC.
+- `request_refresh` accepts only a JSON object with exactly the table's key columns. Each value is read as its column's type, so `{"id": 1}` and `{"id": "1"}` name the same row. Anything else is rejected.
+
 ### Fixed
 
+- A `timestamptz` (or other settings-dependent) primary key written in one time zone and deleted from another left the row's value `ready` with a second, tombstoned key, and a late result for the deleted row was accepted. Keys are now the same in every session.
+- `request_refresh` with a key in a different JSON form (`{"id": 1}`) created a second identity for the row, which a `DELETE` did not tombstone, so a late result for the deleted row was accepted.
+- A worker whose session settings (for example `TimeZone`) differed from the writer's always got `stale_source` from `get_job_input`, and a no-op `UPDATE` from such a session re-queued the row.
 - `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
 - CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
+
+### Upgrade notes (from 0.1.0)
+
+- The upgrade re-encodes every stored key and digest. Keys that name the same row are merged (best status wins), a key whose row no longer exists becomes `deleted`, and a live row's digest is recomputed from the row as it is now (a `ready` value stays `ready`). Open jobs are closed and one new job is queued per `pending` or `stale` row, so workers holding a lease during the upgrade get `stale_lease`.
+- Each `<table>_ai` view is replaced in place with the new join, keeping its owner, grants and dependent objects. If a registered table's columns changed after it was registered, the replacement fails and the upgrade stops with a hint.
+- CI runs this on a 0.1.0 install seeded with the broken states above (`ci/upgrade-data-before.sql`, `ci/upgrade-data-after.sql`).
 
 ## 0.1.0 (2026-12-08)
 
