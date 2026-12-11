@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Added
+
+- Upgrade path from 0.1.0: `ALTER EXTENSION helix UPDATE TO '0.2.0'`. CI checks that an upgraded install has exactly the same functions, tables, indexes, policies and privileges as a fresh 0.2.0 install.
+
+### Fixed
+
+- `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
+- CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
+
 ## 0.1.0 (2026-12-08)
 
 First release, status testing. Tested on PostgreSQL 16, 17 and 18.

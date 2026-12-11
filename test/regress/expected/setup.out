@@ -102,7 +102,7 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
 SELECT helix_ai.version();
  version 
 ---------
- 0.1.0
+ 0.2.0
 (1 row)
 
 SELECT nspname FROM pg_namespace WHERE nspname = 'helix_ai';

@@ -8,8 +8,10 @@ mkdir /build && cp -r /src/. /build/ && chown -R postgres /build
 cd /build && make clean >/dev/null && make && make install
 su postgres -c "initdb -D /tmp/pg >/dev/null && pg_ctl -D /tmp/pg -w -o '-k /tmp -c listen_addresses=' start >/dev/null"
 su postgres -c "cd /build && PGHOST=/tmp make installcheck" || { cat /build/regression.diffs 2>/dev/null; exit 1; }
-# Exactly one installable version, 0.1.0 (setup.out checks version() returns it too).
-[ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT count(*) = 1 AND bool_and(version = '0.1.0') FROM pg_available_extension_versions WHERE name = 'helix'\"")" = t ] || { echo "version check failed"; exit 1; }
+# Installable versions: every release plus the current default (setup.out checks version() returns the default).
+[ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT string_agg(version, ' ' ORDER BY version) FROM pg_available_extension_versions WHERE name = 'helix'\"")" = "0.1.0 0.2.0" ] || { echo "version check failed"; exit 1; }
+# Upgrading from each release must give the same catalog as a fresh install.
+su postgres -c "cd /build && PGHOST=/tmp sh ci/upgrade-check.sh"
 # make install ships the post-install ownership script next to the extension.
 test -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql" || { echo "post-install script not installed"; exit 1; }
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-selftest"
@@ -17,5 +19,9 @@ su postgres -c "cd /build && PGHOST=/tmp make concurrency-check"
 # The examples the README points to: each runs on a fresh database and must
 # reproduce its checked-in output exactly, so the docs cannot go stale.
 for ex in quickstart late-writer; do
-    su postgres -c "cd /build && createdb -h /tmp helix_example_$ex && psql -h /tmp -X -v ON_ERROR_STOP=1 -d helix_example_$ex -f examples/$ex.sql" | diff -u examples/$ex.out -
+    # Output to a file, not a pipe: a pipe would hide psql's exit status, and an
+    # error goes to stderr, so a regenerated .out could bake a failure in unseen.
+    su postgres -c "cd /build && createdb -h /tmp helix_example_$ex && psql -h /tmp -X -v ON_ERROR_STOP=1 -d helix_example_$ex -f examples/$ex.sql > /tmp/$ex.actual" \
+        || { echo "example $ex: psql failed (error above)"; exit 1; }
+    diff -u examples/$ex.out /tmp/$ex.actual
 done

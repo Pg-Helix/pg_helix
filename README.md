@@ -70,7 +70,7 @@ Functions in schema `helix_ai` in 0.1.0, with the signatures `\df helix_ai.*` sh
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 
-Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments.
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments. 0.2.0 (unreleased) revokes this.
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 
