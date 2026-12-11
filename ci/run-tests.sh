@@ -3,7 +3,7 @@
 # Usage: docker run --rm -v "$PWD":/src:ro postgres:17 /src/ci/run-tests.sh
 set -eu
 apt-get update -qq
-apt-get install -y -qq build-essential postgresql-server-dev-"$PG_MAJOR" >/dev/null
+apt-get install -y -qq build-essential postgresql-server-dev-"$PG_MAJOR" python3-psycopg >/dev/null
 mkdir /build && cp -r /src/. /build/ && chown -R postgres /build
 cd /build && make clean >/dev/null && make && make install
 su postgres -c "initdb -D /tmp/pg >/dev/null && pg_ctl -D /tmp/pg -w -o '-k /tmp -c listen_addresses=' start >/dev/null"
@@ -27,3 +27,9 @@ for ex in quickstart late-writer; do
         || { echo "example $ex: psql failed (error above)"; exit 1; }
     diff -u examples/$ex.out /tmp/$ex.actual
 done
+# The reference worker processes the demo rows: all five end up ready.
+su postgres -c "cd /build && createdb -h /tmp helix_worker_demo && psql -h /tmp -X -q -v ON_ERROR_STOP=1 -d helix_worker_demo -f examples/setup.sql > /dev/null && psql -h /tmp -X -q -v ON_ERROR_STOP=1 -d helix_worker_demo -f examples/worker-demo.sql > /dev/null"
+su postgres -c "cd /build && python3 examples/worker.py --dsn 'host=/tmp dbname=helix_worker_demo' --model embed-demo:rev1 --dims 3 --role helix_worker --once" > /tmp/worker.log
+ready=$(su postgres -c "psql -h /tmp -X -At -d helix_worker_demo -c \"SET helix.tenant = 'demo'; SELECT count(*) FILTER (WHERE ai_status = 'ready' AND jsonb_array_length(ai_value) = 3) FROM public.notes_ai\"" | tail -1)
+[ "$ready" = "5" ] || { cat /tmp/worker.log; echo "worker check FAILED: $ready of 5 notes ready"; exit 1; }
+echo "worker ok: 5 of 5 notes ready ($(grep -c ': ok$' /tmp/worker.log) published)"
