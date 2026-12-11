@@ -12,7 +12,8 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 
 -- A partition cannot be registered on its own.
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
--- A role without TRIGGER on it is told only that.
+-- A role that may not register it (here not even a tenant member) learns
+-- nothing about the table.
 SET ROLE helix_worker;
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
 RESET ROLE;
@@ -60,6 +61,7 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 -- A caller with TRIGGER on the table but not on a partition does not get
 -- the partition guarded.
 CREATE ROLE k4_part_app;
+GRANT helix_app TO k4_part_app;
 GRANT USAGE ON SCHEMA helix_ai TO k4_part_app;
 GRANT TRIGGER ON public.k4_pt TO k4_part_app;
 CREATE TABLE public.k4_pt_5 PARTITION OF public.k4_pt FOR VALUES FROM (400) TO (500);

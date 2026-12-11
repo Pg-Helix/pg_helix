@@ -5,6 +5,8 @@
 -- table it has no privilege on at all.
 CREATE TABLE public.owned_by_other (id bigint PRIMARY KEY, name text);
 CREATE ROLE helix_test_registrar NOLOGIN;
+-- A member of the tenants the tests use (0.2.0 tenant membership).
+GRANT helix_app TO helix_test_registrar;
 GRANT USAGE ON SCHEMA helix_ai TO helix_test_registrar;
 SET helix.tenant = 'registrar-tenant';
 SET ROLE helix_test_registrar;

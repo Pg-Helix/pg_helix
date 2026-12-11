@@ -10,6 +10,9 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_worker') THEN
         CREATE ROLE helix_worker NOLOGIN;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_app') THEN
+        CREATE ROLE helix_app NOLOGIN;
+    END IF;
 END $$;
 
 CREATE EXTENSION helix;
@@ -27,3 +30,5 @@ GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_wo
 GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.fail_job(uuid, integer, text, integer) TO helix_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
+
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('cc-tenant', 'helix_app');

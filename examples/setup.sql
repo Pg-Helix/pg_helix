@@ -10,6 +10,9 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_worker') THEN
         CREATE ROLE helix_worker NOLOGIN;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_app') THEN
+        CREATE ROLE helix_app NOLOGIN;
+    END IF;
 END $$;
 
 CREATE EXTENSION helix;
@@ -30,3 +33,8 @@ GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
 -- registered tables.
 GRANT CREATE ON SCHEMA public TO helix_owner;
 ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+
+-- Tenant membership: members of helix_app may act for tenant 'demo' (grant
+-- helix_app to your application's login role). A superuser is a member of
+-- every role, so the examples need no further grant.
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('demo', 'helix_app');

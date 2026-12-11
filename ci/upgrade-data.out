@@ -187,6 +187,8 @@ ORDER BY 1, 2;
 WARNING:  helix upgrade: source 9 (public.up_gone) left as it is: the table no longer exists
 WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
 WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
+WARNING:  helix upgrade: every role may still act for tenant(s) 'up', as in 0.1.0
+HINT:  Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.
 \set ON_ERROR_STOP 1
 SELECT helix_ai.version();
  version 
@@ -350,5 +352,13 @@ FROM public.up_lease;
  leased_publish 
 ----------------
  stale_source
+(1 row)
+
+-- 0.1.0 had no tenant membership: each tenant with registrations got a
+-- NULL member (every role), so the writes above still worked.
+SELECT tenant, member FROM helix_ai.tenant_member ORDER BY 1, 2;
+ tenant | member 
+--------+--------
+ up     | 
 (1 row)
 

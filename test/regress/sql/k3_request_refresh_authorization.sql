@@ -31,6 +31,8 @@ RESET ROLE;
 -- grant -- the authorization fix must not have removed the original
 -- "no direct table grants needed from helix_ai itself" design intent.
 CREATE ROLE helix_test_app_reader NOLOGIN;
+-- A member of the tenants the tests use (0.2.0 tenant membership).
+GRANT helix_app TO helix_test_app_reader;
 GRANT USAGE ON SCHEMA helix_ai TO helix_test_app_reader;
 GRANT SELECT ON public.k3_refresh_auth TO helix_test_app_reader;
 SET ROLE helix_test_app_reader;
