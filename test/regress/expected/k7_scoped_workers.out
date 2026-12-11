@@ -120,10 +120,10 @@ FROM helix_ai.job WHERE source_id = :k7_b_source_id AND completed_at IS NULL;
 -- Tracked columns must exist, and a repeat registration must agree.
 SELECT helix_ai.register_source('public', 'k7_people', 'k7-model', 'rev2', 'pipeline-v1', p_columns => '{nope}');
 ERROR:  helix: p_columns {nope} names a column public.k7_people does not have
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 76 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 83 at RAISE
 SELECT helix_ai.register_source('public', 'k7_people', 'k7-model', 'rev1', 'pipeline-v1', p_columns => '{ssn}');
 ERROR:  helix: public.k7_people is already registered for this model/revision/pipeline with different dims, metric, key columns or tracked columns
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 113 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 120 at RAISE
 SELECT helix_ai.register_source('public', 'k7_people', 'k7-model', 'rev1', 'pipeline-v1', p_columns => '{body}') = :k7_b_source_id AS same_source;
  same_source 
 -------------
@@ -133,7 +133,7 @@ SELECT helix_ai.register_source('public', 'k7_people', 'k7-model', 'rev1', 'pipe
 -- The key alone never changes, so it cannot be the only thing tracked.
 SELECT helix_ai.register_source('public', 'k7_people', 'k7-model', 'rev3', 'pipeline-v1', p_columns => '{id}');
 ERROR:  helix: p_columns must name at least one column of public.k7_people besides its key
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 84 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 91 at RAISE
 -- Many tracked columns: the worker's input has all of them.
 DO $$
 BEGIN

@@ -66,8 +66,7 @@ SELECT helix_ai.backfill(:k9_source_id);
 ERROR:  helix: role helix_worker is not a member of tenant 'k4-tenant'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-SQL statement "SELECT helix_ai._tenant()"
-PL/pgSQL function backfill(bigint,integer) line 10 at PERFORM
+PL/pgSQL function backfill(bigint,integer) line 11 at assignment
 RESET ROLE;
 CREATE ROLE k9_member NOLOGIN;
 GRANT helix_app TO k9_member;

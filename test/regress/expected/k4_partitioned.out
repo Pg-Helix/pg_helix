@@ -80,13 +80,13 @@ SELECT id, body, ai_status FROM public.k4_pt_ai ORDER BY id;
 -- TRUNCATE is refused on the parent and on each partition.
 TRUNCATE public.k4_pt;
 ERROR:  helix: TRUNCATE on public.k4_pt is not captured; use DELETE
-CONTEXT:  PL/pgSQL function _reject_truncate() line 3 at RAISE
+CONTEXT:  PL/pgSQL function _reject_truncate() line 11 at RAISE
 TRUNCATE public.k4_pt_1;
 ERROR:  helix: TRUNCATE on public.k4_pt_1 is not captured; use DELETE
-CONTEXT:  PL/pgSQL function _reject_truncate() line 3 at RAISE
+CONTEXT:  PL/pgSQL function _reject_truncate() line 11 at RAISE
 TRUNCATE public.k4_pt_2;
 ERROR:  helix: TRUNCATE on public.k4_pt_2 is not captured; use DELETE
-CONTEXT:  PL/pgSQL function _reject_truncate() line 3 at RAISE
+CONTEXT:  PL/pgSQL function _reject_truncate() line 11 at RAISE
 -- A partition created later is guarded once register_source runs again.
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
  same_source 
@@ -96,10 +96,13 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 
 TRUNCATE public.k4_pt_3;
 ERROR:  helix: TRUNCATE on public.k4_pt_3 is not captured; use DELETE
-CONTEXT:  PL/pgSQL function _reject_truncate() line 3 at RAISE
+CONTEXT:  PL/pgSQL function _reject_truncate() line 11 at RAISE
 -- A partition helix_owner cannot add a trigger to is reported, not fatal.
-CREATE TABLE public.k4_pt_4 PARTITION OF public.k4_pt FOR VALUES FROM (300) TO (400);
+-- (Attached, so the schema-change guard meets the same refusal.)
+CREATE TABLE public.k4_pt_4 (id int PRIMARY KEY, body text);
 REVOKE TRIGGER ON public.k4_pt_4 FROM helix_owner;
+ALTER TABLE public.k4_pt ATTACH PARTITION public.k4_pt_4 FOR VALUES FROM (300) TO (400);
+WARNING:  helix: TRUNCATE on partition public.k4_pt_4 is not refused: permission denied for table k4_pt_4
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 WARNING:  helix: TRUNCATE on partition public.k4_pt_4 is not refused: permission denied for table k4_pt_4
 HINT:  Grant helix_owner TRIGGER on the partition and USAGE on its schema, then call register_source again.
@@ -114,7 +117,10 @@ CREATE ROLE k4_part_app;
 GRANT helix_app TO k4_part_app;
 GRANT USAGE ON SCHEMA helix_ai TO k4_part_app;
 GRANT TRIGGER ON public.k4_pt TO k4_part_app;
+-- (Created with the schema-change guard off, as before 0.2.0.)
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
 CREATE TABLE public.k4_pt_5 PARTITION OF public.k4_pt FOR VALUES FROM (400) TO (500);
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 GRANT TRIGGER ON public.k4_pt_4 TO helix_owner;
 SET ROLE k4_part_app;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
@@ -144,7 +150,7 @@ GROUP BY c.relname ORDER BY 1;
 RESET helix.tenant;
 INSERT INTO public.k4_pt VALUES (5, 'z');
 ERROR:  helix: write to public.k4_pt with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
-CONTEXT:  PL/pgSQL function _capture_change() line 102 at RAISE
+CONTEXT:  PL/pgSQL function _capture_change() line 104 at RAISE
 DROP TABLE public.k4_pt CASCADE;
 NOTICE:  drop cascades to view k4_pt_ai
 DROP OWNED BY k4_part_app;

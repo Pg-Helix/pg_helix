@@ -55,8 +55,10 @@ TRUNCATE public.k4_pt_2;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 TRUNCATE public.k4_pt_3;
 -- A partition helix_owner cannot add a trigger to is reported, not fatal.
-CREATE TABLE public.k4_pt_4 PARTITION OF public.k4_pt FOR VALUES FROM (300) TO (400);
+-- (Attached, so the schema-change guard meets the same refusal.)
+CREATE TABLE public.k4_pt_4 (id int PRIMARY KEY, body text);
 REVOKE TRIGGER ON public.k4_pt_4 FROM helix_owner;
+ALTER TABLE public.k4_pt ATTACH PARTITION public.k4_pt_4 FOR VALUES FROM (300) TO (400);
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 -- A caller with TRIGGER on the table but not on a partition does not get
 -- the partition guarded.
@@ -64,7 +66,10 @@ CREATE ROLE k4_part_app;
 GRANT helix_app TO k4_part_app;
 GRANT USAGE ON SCHEMA helix_ai TO k4_part_app;
 GRANT TRIGGER ON public.k4_pt TO k4_part_app;
+-- (Created with the schema-change guard off, as before 0.2.0.)
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
 CREATE TABLE public.k4_pt_5 PARTITION OF public.k4_pt FOR VALUES FROM (400) TO (500);
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 GRANT TRIGGER ON public.k4_pt_4 TO helix_owner;
 SET ROLE k4_part_app;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;

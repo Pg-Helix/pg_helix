@@ -24,8 +24,7 @@ SELECT helix_ai.request_refresh(:k3_refresh_auth_source_id, jsonb_build_object('
 ERROR:  helix: role helix_worker is not a member of tenant 'refresh-auth-tenant'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-SQL statement "SELECT helix_ai._tenant()"
-PL/pgSQL function request_refresh(bigint,jsonb) line 14 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 15 at assignment
 RESET ROLE;
 -- Positive control: an ordinary role that genuinely has SELECT on the
 -- table (the normal "application" shape helix_app plays in the Foundry

@@ -67,3 +67,7 @@ FROM pg_extension e, generate_subscripts(e.extconfig, 1) AS i
 JOIN pg_class c ON true
 WHERE e.extname = 'helix' AND c.oid = e.extconfig[i]
 ORDER BY 1;
+SELECT 'event trigger ' || evtname || ' on ' || evtevent || ' tags=' || coalesce(evttags::text, '') || ' enabled=' || evtenabled::text
+       || ' function=' || evtfoid::regprocedure || ' owner=' || pg_get_userbyid(evtowner)
+FROM pg_event_trigger WHERE evtfoid IN (SELECT oid FROM pg_proc WHERE pronamespace = 'helix_ai'::regnamespace)
+ORDER BY 1;
