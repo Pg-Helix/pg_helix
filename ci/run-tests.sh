@@ -12,6 +12,8 @@ su postgres -c "cd /build && PGHOST=/tmp make installcheck" || { cat /build/regr
 [ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT string_agg(version, ' ' ORDER BY version) FROM pg_available_extension_versions WHERE name = 'helix'\"")" = "0.1.0 0.2.0" ] || { echo "version check failed"; exit 1; }
 # Upgrading from each release must give the same catalog as a fresh install.
 su postgres -c "cd /build && PGHOST=/tmp sh ci/upgrade-check.sh"
+# Owner refusal, and dump/restore keeping helix's data.
+su postgres -c "cd /build && PGHOST=/tmp sh ci/install-check.sh"
 # make install ships the post-install ownership script next to the extension.
 test -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql" || { echo "post-install script not installed"; exit 1; }
 su postgres -c "cd /build && PGHOST=/tmp make concurrency-selftest"

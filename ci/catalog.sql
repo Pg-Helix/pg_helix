@@ -62,3 +62,8 @@ JOIN pg_depend d ON d.classid = i.classoid AND d.objid = i.objoid AND d.deptype 
 WHERE d.refclassid = 'pg_extension'::regclass
   AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'helix')
 ORDER BY 1;
+SELECT 'extconfig ' || c.oid::regclass || ' filter=' || coalesce(e.extcondition[i], '')
+FROM pg_extension e, generate_subscripts(e.extconfig, 1) AS i
+JOIN pg_class c ON true
+WHERE e.extname = 'helix' AND c.oid = e.extconfig[i]
+ORDER BY 1;

@@ -1,0 +1,183 @@
+-- check_install() lists what is wrong with an install (0.2.0), and
+-- register_source no longer trusts a trigger just because it has helix's
+-- name. The regression database still holds registrations whose tables
+-- earlier tests dropped, so each check here looks at its own table.
+CREATE TABLE public.k8_docs (id int PRIMARY KEY, body text);
+SET helix.tenant = 'k4-tenant';
+SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
+ problem 
+---------
+(0 rows)
+
+-- A disabled capture trigger: reported, and register_source refuses to
+-- treat the table as registered.
+ALTER TABLE public.k8_docs DISABLE TRIGGER helix_ai_capture;
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
+                               problem                                
+----------------------------------------------------------------------
+ trigger helix_ai_capture on public.k8_docs (source <id>) is disabled
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: trigger helix_ai_capture on public.k8_docs is disabled
+HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
+SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+ALTER TABLE public.k8_docs ENABLE TRIGGER helix_ai_capture;
+-- A trigger with helix's name that calls something else.
+CREATE FUNCTION public.k8_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+DROP TRIGGER helix_ai_capture ON public.k8_docs;
+CREATE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON public.k8_docs FOR EACH ROW EXECUTE FUNCTION public.k8_noop();
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
+                                     problem                                     
+---------------------------------------------------------------------------------
+ trigger helix_ai_capture on public.k8_docs (source <id>) calls another function
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: trigger helix_ai_capture on public.k8_docs calls another function
+HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
+SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+DROP TRIGGER helix_ai_capture ON public.k8_docs;
+SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
+ registered_again 
+------------------
+ t
+(1 row)
+
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
+ problem 
+---------
+(0 rows)
+
+-- A capture trigger that fires on INSERT only misses updates and deletes.
+DROP TRIGGER helix_ai_capture ON public.k8_docs;
+CREATE TRIGGER helix_ai_capture AFTER INSERT ON public.k8_docs FOR EACH ROW EXECUTE FUNCTION helix_ai._capture_change();
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
+                                        problem                                         
+----------------------------------------------------------------------------------------
+ trigger helix_ai_capture on public.k8_docs (source <id>) does not fire on every change
+(1 row)
+
+DROP TRIGGER helix_ai_capture ON public.k8_docs;
+SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
+ registered_again 
+------------------
+ t
+(1 row)
+
+-- Partitions: a partition's copy of the capture trigger can be disabled on
+-- its own, and a partition added later has no TRUNCATE guard until
+-- register_source runs again.
+CREATE TABLE public.k8_pt (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE public.k8_pt_1 PARTITION OF public.k8_pt FOR VALUES FROM (0) TO (10);
+SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+ALTER TABLE public.k8_pt_1 DISABLE TRIGGER helix_ai_capture;
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
+                               problem                                
+----------------------------------------------------------------------
+ trigger helix_ai_capture on public.k8_pt_1 (source <id>) is disabled
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: trigger helix_ai_capture on public.k8_pt_1 is disabled
+HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
+SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
+CREATE TABLE public.k8_pt_2 PARTITION OF public.k8_pt FOR VALUES FROM (10) TO (20);
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
+                                                        problem                                                        
+-----------------------------------------------------------------------------------------------------------------------
+ public.k8_pt_2 (source <id>) has no helix_ai_no_truncate trigger: TRUNCATE is not refused; call register_source again
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
+ registered_again 
+------------------
+ t
+(1 row)
+
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
+ problem 
+---------
+(0 rows)
+
+-- A tenant whose registrations have no member left (for example a restore
+-- that could not load tenant_member).
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k8-lonely', 'helix_app');
+SET helix.tenant = 'k8-lonely';
+CREATE TABLE public.k8_lonely (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'k8_lonely', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+DELETE FROM helix_ai.tenant_member WHERE tenant = 'k8-lonely';
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k8-lonely%';
+                                               problem                                                
+------------------------------------------------------------------------------------------------------
+ tenant 'k8-lonely' has registrations but no members: no role may act for it (helix_ai.tenant_member)
+(1 row)
+
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k8-lonely', 'helix_app');
+SET helix.tenant = 'k4-tenant';
+-- An internal function made executable by PUBLIC, and an owner that
+-- row-level security does not apply to.
+GRANT EXECUTE ON FUNCTION helix_ai._tombstone_key(bigint, text, jsonb) TO PUBLIC;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'internal%';
+                                   problem                                   
+-----------------------------------------------------------------------------
+ internal function _tombstone_key(bigint,text,jsonb) is executable by PUBLIC
+(1 row)
+
+REVOKE EXECUTE ON FUNCTION helix_ai._tombstone_key(bigint, text, jsonb) FROM PUBLIC;
+BEGIN;
+ALTER ROLE helix_owner BYPASSRLS;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'helix_ai is owned%';
+                                                                              problem                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ helix_ai is owned by helix_owner, which has BYPASSRLS: row-level security does not apply to helix's own functions; ALTER ROLE helix_owner NOSUPERUSER NOBYPASSRLS
+(1 row)
+
+ROLLBACK;
+-- The owner with no tenant set sees no registrations, and says so.
+SET ROLE helix_owner;
+RESET helix.tenant;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'registered tables%';
+                                                                     problem                                                                      
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ registered tables were not checked: helix.tenant is not set, and row-level security hides every registration from a role that is not a superuser
+(1 row)
+
+RESET ROLE;
+SET helix.tenant = 'k4-tenant';
+-- Only the owner and superusers may run it.
+SET ROLE helix_worker;
+SELECT * FROM helix_ai.check_install();
+ERROR:  permission denied for function check_install
+RESET ROLE;
+RESET helix.tenant;
+DROP TABLE public.k8_docs CASCADE;
+NOTICE:  drop cascades to view k8_docs_ai
+DROP TABLE public.k8_pt CASCADE;
+NOTICE:  drop cascades to view k8_pt_ai
+DROP TABLE public.k8_lonely CASCADE;
+NOTICE:  drop cascades to view k8_lonely_ai
+DROP FUNCTION public.k8_noop();

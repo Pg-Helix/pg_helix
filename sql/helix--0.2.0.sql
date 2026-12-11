@@ -951,6 +951,31 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai._reject_truncate() FROM PUBLIC;
 
+-- _trigger_problem: what is wrong with one of helix's triggers, or NULL.
+-- helix_ai_capture must be AFTER INSERT OR UPDATE OR DELETE FOR EACH ROW
+-- (tgtype 29) calling _capture_change, helix_ai_no_truncate BEFORE
+-- TRUNCATE FOR EACH STATEMENT (tgtype 34) calling _reject_truncate; both
+-- enabled, with no WHEN clause or column list, or some changes go
+-- uncaptured while the table looks registered.
+CREATE FUNCTION helix_ai._trigger_problem(t pg_catalog.pg_trigger)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$
+    SELECT CASE
+        WHEN t.tgfoid <> CASE t.tgname WHEN 'helix_ai_capture' THEN 'helix_ai._capture_change()'::regprocedure
+                                       ELSE 'helix_ai._reject_truncate()'::regprocedure END
+            THEN 'calls another function'
+        WHEN t.tgenabled NOT IN ('O', 'A') THEN 'is disabled'
+        WHEN t.tgtype <> CASE t.tgname WHEN 'helix_ai_capture' THEN 29 ELSE 34 END
+             OR t.tgqual IS NOT NULL OR cardinality(t.tgattr::int2[]) > 0
+            THEN 'does not fire on every change'
+    END
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._trigger_problem(pg_catalog.pg_trigger) FROM PUBLIC;
+
 CREATE FUNCTION helix_ai._ensure_capture_trigger(p_schema name, p_table name)
 RETURNS void
 LANGUAGE plpgsql
@@ -958,8 +983,25 @@ SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai
 AS $$
 DECLARE
-    v_part regclass;
+    v_part    regclass;
+    v_problem text;
 BEGIN
+    -- A trigger with helix's name, on the table or any of its partitions,
+    -- that is disabled, calls another function or misses some changes
+    -- would leave changes uncaptured while the table looks registered
+    -- (0.1.0 trusted the name).
+    SELECT format('%s on %s %s', t.tgname, t.tgrelid::regclass, helix_ai._trigger_problem(t)) INTO v_problem
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
+      AND t.tgrelid IN (SELECT format('%I.%I', p_schema, p_table)::regclass
+                        UNION SELECT relid FROM pg_catalog.pg_partition_tree(format('%I.%I', p_schema, p_table)::regclass))
+      AND helix_ai._trigger_problem(t) IS NOT NULL
+    ORDER BY 1
+    LIMIT 1;
+    IF v_problem IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: trigger %', v_problem
+            USING HINT = 'Drop it (helix creates its own), or fix it, then call register_source again.';
+    END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_trigger t
         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
@@ -1011,6 +1053,81 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai._ensure_capture_trigger(name, name) FROM PUBLIC;
+
+-- check_install (0.2.0): what is wrong with this install, one row per
+-- problem; no rows means none found. Not SECURITY DEFINER and not granted
+-- to PUBLIC: a superuser sees every tenant's registrations, the extension
+-- owner only those of the tenant helix.tenant names (row-level security).
+CREATE FUNCTION helix_ai.check_install()
+RETURNS TABLE (problem text)
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, helix_ai
+AS $$
+    WITH owner AS (
+        SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls
+        FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+        WHERE n.nspname = 'helix_ai'
+    ),
+    registered AS (
+        SELECT s.id, s.tenant, s.schema_name, s.table_name, c.oid AS relid
+        FROM helix_ai.source s
+        LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name AND c.relkind IN ('r', 'p')
+    ),
+    tables AS (
+        -- Each registered table, and each table under it if partitioned.
+        SELECT r.id, r.relid AS top, r.relid FROM registered r WHERE r.relid IS NOT NULL
+        UNION
+        SELECT r.id, r.relid, t.relid FROM registered r, pg_catalog.pg_partition_tree(r.relid) t
+        JOIN pg_catalog.pg_class c ON c.oid = t.relid
+        WHERE r.relid IS NOT NULL AND t.level > 0 AND c.relkind IN ('r', 'p')
+    )
+    SELECT format('helix_ai is owned by %s, which %s: row-level security does not apply to helix''s own functions; %s',
+                  o.rolname, CASE WHEN o.rolsuper THEN 'is a superuser' ELSE 'has BYPASSRLS' END,
+                  CASE WHEN o.rolname = 'helix_owner' THEN 'ALTER ROLE helix_owner NOSUPERUSER NOBYPASSRLS'
+                       ELSE 'run helix_post_install_ownership.sql' END)
+    FROM owner o WHERE o.rolsuper OR o.rolbypassrls
+    UNION ALL
+    SELECT format('%s %s is owned by %s, not %s', CASE c.relkind WHEN 'v' THEN 'view' WHEN 'S' THEN 'sequence' ELSE 'table' END,
+                  c.oid::regclass, pg_catalog.pg_get_userbyid(c.relowner), o.rolname)
+    FROM pg_catalog.pg_class c, owner o
+    WHERE c.relnamespace = 'helix_ai'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'S') AND c.relowner <> o.oid
+    UNION ALL
+    SELECT format('function %s is owned by %s, not %s', p.oid::regprocedure, pg_catalog.pg_get_userbyid(p.proowner), o.rolname)
+    FROM pg_catalog.pg_proc p, owner o
+    WHERE p.pronamespace = 'helix_ai'::regnamespace AND p.proowner <> o.oid
+    UNION ALL
+    SELECT format('internal function %s is executable by PUBLIC', p.oid::regprocedure)
+    FROM pg_catalog.pg_proc p
+    WHERE p.pronamespace = 'helix_ai'::regnamespace AND p.proname LIKE '\_%'
+      AND p.proname NOT IN ('_canon_text', '_is_member')
+      AND pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+    UNION ALL
+    SELECT 'registered tables were not checked: helix.tenant is not set, and row-level security hides every registration from a role that is not a superuser'
+    WHERE NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)
+      AND NULLIF(current_setting('helix.tenant', true), '') IS NULL
+    UNION ALL
+    SELECT format('registered table %I.%I (source %s) no longer exists', r.schema_name, r.table_name, r.id)
+    FROM registered r WHERE r.relid IS NULL
+    UNION ALL
+    SELECT format('tenant %L has registrations but no members: no role may act for it (helix_ai.tenant_member)', r.tenant)
+    FROM (SELECT DISTINCT tenant FROM registered) r
+    WHERE NOT EXISTS (SELECT 1 FROM helix_ai.tenant_member m WHERE m.tenant = r.tenant)
+    UNION ALL
+    SELECT format('%s (source %s) has no %s trigger%s', t.relid::regclass, t.id, g.name,
+                  CASE WHEN g.name = 'helix_ai_capture' THEN ': changes are not captured'
+                       ELSE ': TRUNCATE is not refused; call register_source again' END)
+    FROM tables t, (VALUES ('helix_ai_capture'), ('helix_ai_no_truncate')) AS g(name)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid = t.relid AND x.tgname = g.name)
+    UNION ALL
+    SELECT format('trigger %s on %s (source %s) %s', x.tgname, t.relid::regclass, t.id, helix_ai._trigger_problem(x))
+    FROM tables t JOIN pg_catalog.pg_trigger x ON x.tgrelid = t.relid AND x.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
+    WHERE helix_ai._trigger_problem(x) IS NOT NULL
+    ORDER BY 1
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.check_install() FROM PUBLIC;
 
 -- request_refresh re-reads the CURRENT row at p_source_key (not whatever
 -- digest happened to be cached) and enqueues a job against it -- for a
@@ -1537,3 +1654,16 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai.get_job_input(uuid, integer) FROM PUBLIC;
+
+-- pg_dump (0.2.0): an extension's own tables are not dumped unless marked
+-- as configuration. These hold the registrations, values, jobs, tenant
+-- members and worker grants, so a dump without them restores an empty
+-- helix. (pg_dump records no owners of extension objects: after a
+-- restore, run helix_post_install_ownership.sql again; check_install()
+-- reports it.)
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.source', '');
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.source_id_seq', '');
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.derived_value', '');
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.job', '');
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.tenant_member', '');
+SELECT pg_catalog.pg_extension_config_dump('helix_ai.worker_grant', '');

@@ -1,0 +1,64 @@
+#!/bin/sh
+# Install checks, run by ci/run-tests.sh against a running cluster (PGHOST
+# set) after the regression suite:
+#   1. The post-install ownership script refuses a helix_owner that
+#      row-level security would not apply to (BYPASSRLS).
+#   2. pg_dump / pg_restore keep every registration, value, job, tenant
+#      member and worker grant; check_install() reports the restored
+#      install's ownership (pg_dump records none for extension objects)
+#      until the post-install script runs again; a write after the restore
+#      is captured; a new registration does not reuse a restored id.
+set -eu
+PSQL="psql -X -q -v ON_ERROR_STOP=1"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "install check FAILED: $*"; exit 1; }
+
+# 1. BYPASSRLS owner refused. helix_owner is cluster-wide: put it back.
+dropdb --if-exists helix_bad_owner
+createdb helix_bad_owner
+$PSQL -d helix_bad_owner -c "CREATE EXTENSION helix"
+$PSQL -d helix_bad_owner -c "ALTER ROLE helix_owner BYPASSRLS"
+if $PSQL -d helix_bad_owner -f sql/helix_post_install_ownership.sql 2> "$tmp/bad.err"; then
+    $PSQL -d helix_bad_owner -c "ALTER ROLE helix_owner NOBYPASSRLS"
+    fail "the ownership script accepted a BYPASSRLS helix_owner"
+fi
+$PSQL -d helix_bad_owner -c "ALTER ROLE helix_owner NOBYPASSRLS"
+grep -q "helix_owner must exist and be NOSUPERUSER NOBYPASSRLS" "$tmp/bad.err" || { cat "$tmp/bad.err"; fail "unexpected error"; }
+dropdb helix_bad_owner
+echo "install refusal ok: a BYPASSRLS helix_owner is refused"
+
+# 2. Dump and restore.
+counts() {
+    psql -X -At -d "$1" -c "SELECT (SELECT count(*) FROM helix_ai.source) || ' sources, '
+        || (SELECT count(*) FROM helix_ai.derived_value) || ' values, ' || (SELECT count(*) FROM helix_ai.job) || ' jobs, '
+        || (SELECT count(*) FROM helix_ai.tenant_member) || ' members, ' || (SELECT count(*) FROM helix_ai.worker_grant) || ' grants'"
+}
+dropdb --if-exists helix_dump_src
+dropdb --if-exists helix_dump_dst
+createdb helix_dump_src
+$PSQL -d helix_dump_src -f examples/quickstart.sql > /dev/null
+before=$(counts helix_dump_src)
+pg_dump -Fc -d helix_dump_src -f "$tmp/helix.dump"
+createdb helix_dump_dst
+pg_restore --exit-on-error -d helix_dump_dst "$tmp/helix.dump"
+after=$(counts helix_dump_dst)
+[ "$before" = "$after" ] || fail "restored $after, dumped $before"
+
+problems=$(psql -X -At -d helix_dump_dst -c "SELECT count(*) FROM helix_ai.check_install()")
+[ "$problems" -gt 0 ] || fail "check_install() found nothing wrong with a restored install's ownership"
+$PSQL -d helix_dump_dst -f sql/helix_post_install_ownership.sql
+problems=$(psql -X -At -d helix_dump_dst -c "SELECT string_agg(problem, '; ') FROM helix_ai.check_install()")
+[ -z "$problems" ] || fail "check_install() after the ownership script: $problems"
+
+$PSQL -d helix_dump_dst -c "SET helix.tenant = 'demo'; INSERT INTO public.docs VALUES (2, 'after restore')"
+captured=$(psql -X -At -d helix_dump_dst -c "SELECT dv.status || ' ' || (SELECT count(*) FROM helix_ai.job j
+    WHERE j.source_key = dv.source_key AND j.completed_at IS NULL)
+    FROM helix_ai.derived_value dv WHERE dv.source_key = '{\"id\": \"2\"}'")
+[ "$captured" = "pending 1" ] || fail "a write after the restore gave '$captured', not 'pending 1'"
+newid=$(psql -X -q -At -d helix_dump_dst -c "CREATE TABLE public.docs2 (id int PRIMARY KEY); SET helix.tenant = 'demo';
+    SELECT helix_ai.register_source('public', 'docs2', 'embed-demo', 'rev1', 'pipeline-v1') > (SELECT max(id) FROM helix_ai.source WHERE table_name = 'docs')")
+[ "$newid" = "t" ] || fail "a new registration after the restore reused a restored id"
+dropdb helix_dump_src
+dropdb helix_dump_dst
+echo "dump/restore ok: $after kept, ownership reported then fixed, capture works"
