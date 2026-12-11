@@ -32,3 +32,31 @@ WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND classid = 'pg_
   AND objid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass);
 SELECT relname, pg_get_userbyid(relowner) AS owner, has_table_privilege('public', oid, 'SELECT') AS public_can_select
 FROM pg_class WHERE oid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass) ORDER BY 1;
+
+-- The partitioned table: writes are captured, and its partition got the
+-- TRUNCATE guard.
+SET helix.tenant = 'up';
+INSERT INTO public.up_parts VALUES (1, 'x');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_parts';
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.up_parts_1'::regclass AND NOT tgisinternal ORDER BY 1;
+SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS reregistered_part;
+
+-- The partition registered on its own keeps working, and its parent cannot
+-- be registered on top of it.
+SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'pipeline-v1') IS NOT NULL AS reregistered_old;
+INSERT INTO public.up_old VALUES (2, 'y');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_old_1' ORDER BY 1;
+CREATE TEMP TABLE old_parent (outcome text);
+DO $$
+BEGIN
+    PERFORM helix_ai.register_source('public', 'up_old', 'up-old-model', 'rev1', 'pipeline-v1');
+    INSERT INTO old_parent VALUES ('registered');
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO old_parent VALUES (SQLERRM);
+END $$;
+SELECT outcome AS register_old_parent FROM old_parent;
+RESET helix.tenant;

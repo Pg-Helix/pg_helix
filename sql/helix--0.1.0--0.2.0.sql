@@ -226,15 +226,27 @@ SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' S
 AS $$
 DECLARE
     v_source     helix_ai.source%ROWTYPE;
+    r            record;
+    v_schema     name;
+    v_table      name;
     v_old_key    jsonb;
     v_new_key    jsonb;
     v_digest     text;
     v_generation bigint;
 BEGIN
-    FOR v_source IN
-        SELECT * FROM helix_ai.source
-        WHERE schema_name = TG_TABLE_SCHEMA::name AND table_name = TG_TABLE_NAME::name
+    -- On a partitioned table this trigger is a clone on the leaf partition
+    -- the row is in, so TG_RELID is that partition: the registration is on
+    -- one of its ancestors (pg_partition_ancestors returns nothing for a
+    -- table that is not in a partition tree, hence the TG_RELID arm).
+    FOR r IN
+        SELECT s AS src, c.oid AS relid
+        FROM helix_ai.source s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name
+        WHERE c.oid = TG_RELID OR c.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(TG_RELID))
+        ORDER BY s.id
     LOOP
+        v_source := r.src;
         IF TG_OP = 'DELETE' THEN
             v_old_key := helix_ai._row_key_jsonb(v_source.key_columns, OLD);
             -- Tombstone: publish_result rejects any later write to this key
@@ -253,7 +265,21 @@ BEGIN
             END IF;
         END IF;
 
-        v_digest := helix_ai._row_digest(NEW);
+        IF r.relid = TG_RELID THEN
+            v_digest := helix_ai._row_digest(NEW);
+        ELSE
+            -- The digest is of the row as the registered table returns it
+            -- (what request_refresh and get_job_input read): a partition's
+            -- columns can be in another order, so NEW's own text differs.
+            -- ponytail: catalog read + EXECUTE per row per registration on
+            -- partitioned tables; cache the column list if bulk loads need it.
+            EXECUTE format('SELECT helix_ai._row_digest(ROW(%s)::%s)',
+                (SELECT string_agg(format('($1).%I', a.attname), ', ' ORDER BY a.attnum)
+                 FROM pg_catalog.pg_attribute a
+                 WHERE a.attrelid = r.relid AND a.attnum > 0 AND NOT a.attisdropped),
+                r.relid::regclass)
+            INTO v_digest USING NEW;
+        END IF;
 
         INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest, generation)
         VALUES (v_source.id, v_source.tenant, v_new_key, 'pending', v_digest, 1)
@@ -298,8 +324,12 @@ BEGIN
     -- registration means row-level security hid it: helix.tenant is unset
     -- or names another tenant. Fail the write rather than lose the change.
     IF NOT FOUND THEN
+        -- Name the table written to, not the partition the row landed in.
+        SELECT n.nspname, c.relname INTO v_schema, v_table
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = COALESCE(pg_catalog.pg_partition_root(TG_RELID), TG_RELID);
         RAISE EXCEPTION 'helix: write to %.% with helix.tenant %: change not captured; set helix.tenant to the registering tenant',
-            TG_TABLE_SCHEMA, TG_TABLE_NAME,
+            v_schema, v_table,
             COALESCE(quote_literal(NULLIF(current_setting('helix.tenant', true), '')), '<unset>');
     END IF;
 
@@ -326,6 +356,7 @@ DECLARE
     v_key_columns name[];
     v_id          bigint;
     v_existing    helix_ai.source%ROWTYPE;
+    v_part        regclass;
 BEGIN
     v_tenant := current_setting('helix.tenant', true);
     IF v_tenant IS NULL OR v_tenant = '' THEN
@@ -349,6 +380,25 @@ BEGIN
     -- over, any table in the database regardless of ownership.
     IF NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'TRIGGER') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on %.% to register it (TRIGGER privilege required)', p_schema, p_table;
+    END IF;
+
+    -- Register a partitioned table, not its partitions: the capture trigger
+    -- is cloned onto every partition. A partition registered directly in
+    -- 0.1.0 stays usable.
+    IF (SELECT relispartition FROM pg_catalog.pg_class WHERE oid = v_relid)
+       AND NOT EXISTS (SELECT 1 FROM helix_ai.source WHERE schema_name = p_schema AND table_name = p_table) THEN
+        RAISE EXCEPTION 'helix: %.% is a partition; register its partitioned table instead', p_schema, p_table;
+    END IF;
+    -- Such a partition has its own capture trigger, which the parent's
+    -- could not be cloned over.
+    SELECT t.relid::regclass INTO v_part
+    FROM pg_catalog.pg_partition_tree(v_relid) t
+    JOIN pg_catalog.pg_trigger g ON g.tgrelid = t.relid
+    WHERE t.level > 0 AND g.tgname = 'helix_ai_capture' AND g.tgparentid = 0
+    LIMIT 1;
+    IF v_part IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: partition % of %.% is registered on its own; keep using that registration', v_part, p_schema, p_table
+            USING HINT = format('If it is no longer registered, DROP TRIGGER helix_ai_capture ON %s and helix_ai_no_truncate on it.', v_part);
     END IF;
 
     SELECT array_agg(a.attname ORDER BY k.ord) INTO v_key_columns
@@ -399,6 +449,65 @@ BEGIN
     PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);
 
     RETURN v_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai._ensure_capture_trigger(p_schema name, p_table name)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_part regclass;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = p_schema AND c.relname = p_table AND t.tgname = 'helix_ai_capture'
+    ) THEN
+        EXECUTE format(
+            'CREATE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON %I.%I
+             FOR EACH ROW EXECUTE FUNCTION helix_ai._capture_change()',
+            p_schema, p_table
+        );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = p_schema AND c.relname = p_table AND t.tgname = 'helix_ai_no_truncate'
+    ) THEN
+        EXECUTE format(
+            'CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %I.%I
+             FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()',
+            p_schema, p_table
+        );
+    END IF;
+    -- The row trigger above is cloned onto every partition, including ones
+    -- attached later; a statement trigger is not, and TRUNCATE of one
+    -- partition fires only that partition's own. Partitions attached after
+    -- this call get one when register_source is called again.
+    FOR v_part IN
+        SELECT t.relid FROM pg_catalog.pg_partition_tree(format('%I.%I', p_schema, p_table)::regclass) t
+        JOIN pg_catalog.pg_class c ON c.oid = t.relid
+        WHERE t.level > 0 AND c.relkind IN ('r', 'p')
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = t.relid AND g.tgname = 'helix_ai_no_truncate')
+    LOOP
+        -- Only on partitions the caller could add a trigger to themselves.
+        IF NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_part, 'TRIGGER') THEN
+            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: % has no TRIGGER privilege on it', v_part, helix_ai._caller();
+            CONTINUE;
+        END IF;
+        BEGIN
+            EXECUTE format('CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %s
+                 FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()', v_part);
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: %', v_part, SQLERRM
+                USING HINT = 'Grant helix_owner TRIGGER on the partition and USAGE on its schema, then call register_source again.';
+        END;
+    END LOOP;
 END;
 $$;
 
@@ -753,6 +862,9 @@ BEGIN
                     s.id, s.schema_name, s.table_name, v_queued;
             END IF;
         END IF;
+
+        -- 0.2.0 also guards TRUNCATE on each partition.
+        PERFORM helix_ai._ensure_capture_trigger(s.schema_name, s.table_name);
 
         UPDATE helix_ai.job SET completed_at = now()
         WHERE source_id = s.id AND completed_at IS NULL AND NOT dead_letter;

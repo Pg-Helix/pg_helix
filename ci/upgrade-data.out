@@ -92,6 +92,34 @@ SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'targ
 (1 row)
 
 RESET extra_float_digits;
+-- A partitioned table: 0.1.0 refused every write to it, and did not
+-- guard TRUNCATE on its partitions.
+CREATE TABLE public.up_parts (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.up_parts_1 PARTITION OF public.up_parts FOR VALUES FROM (0) TO (100);
+SELECT helix_ai.register_source('public', 'up_parts', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_parts;
+ registered_parts 
+------------------
+ t
+(1 row)
+
+-- One of its partitions registered as well, after it.
+SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_part_too;
+ registered_part_too 
+---------------------
+ t
+(1 row)
+
+-- A partition registered on its own: in 0.1.0 the only way writes to a
+-- partitioned table were captured.
+CREATE TABLE public.up_old (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.up_old_1 PARTITION OF public.up_old FOR VALUES FROM (0) TO (100);
+SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_old;
+ registered_old 
+----------------
+ t
+(1 row)
+
+INSERT INTO public.up_old VALUES (1, 'x');
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
@@ -109,9 +137,10 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
  up_events  | {"ts": "2026-01-03 05:00:00+05"} | pending | 
+ up_old_1   | {"id": "1"}                      | pending | 
  up_ratios  | {"r": "0.333333333333333"}       | ready   | "third"
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(13 rows)
+(14 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -125,7 +154,8 @@ ORDER BY 1, 2;
  up_docs    | {"id": 2}
  up_events  | {"ts": "2026-01-02 05:00:00+05"}
  up_events  | {"ts": "2026-01-03 05:00:00+05"}
-(6 rows)
+ up_old_1   | {"id": "1"}
+(7 rows)
 
 WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
 WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
@@ -149,10 +179,11 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
  up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | stale   | "c"
+ up_old_1   | {"id": "1"}                      | pending | 
  up_ratios  | {"r": "0.333333333333333"}       | deleted | 
  up_ratios  | {"r": "0.3333333333333333"}      | pending | 
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(11 rows)
+(12 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -165,8 +196,9 @@ ORDER BY 1, 2;
  up_docs    | {"id": "2"}
  up_events  | {"ts": "2026-01-02 00:00:00+00"}
  up_events  | {"ts": "2026-01-03 00:00:00+00"}
+ up_old_1   | {"id": "1"}
  up_ratios  | {"r": "0.3333333333333333"}
-(6 rows)
+(7 rows)
 
 -- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';
@@ -222,3 +254,61 @@ FROM pg_class WHERE oid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'
  up_events_ai | helix_owner | t
 (2 rows)
 
+-- The partitioned table: writes are captured, and its partition got the
+-- TRUNCATE guard.
+SET helix.tenant = 'up';
+INSERT INTO public.up_parts VALUES (1, 'x');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_parts';
+ source_key  | status  
+-------------+---------
+ {"id": "1"} | pending
+(1 row)
+
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.up_parts_1'::regclass AND NOT tgisinternal ORDER BY 1;
+        tgname        
+----------------------
+ helix_ai_capture
+ helix_ai_no_truncate
+(2 rows)
+
+SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS reregistered_part;
+ reregistered_part 
+-------------------
+ t
+(1 row)
+
+-- The partition registered on its own keeps working, and its parent cannot
+-- be registered on top of it.
+SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'pipeline-v1') IS NOT NULL AS reregistered_old;
+ reregistered_old 
+------------------
+ t
+(1 row)
+
+INSERT INTO public.up_old VALUES (2, 'y');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_old_1' ORDER BY 1;
+ source_key  | status  
+-------------+---------
+ {"id": "1"} | pending
+ {"id": "2"} | pending
+(2 rows)
+
+CREATE TEMP TABLE old_parent (outcome text);
+DO $$
+BEGIN
+    PERFORM helix_ai.register_source('public', 'up_old', 'up-old-model', 'rev1', 'pipeline-v1');
+    INSERT INTO old_parent VALUES ('registered');
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO old_parent VALUES (SQLERRM);
+END $$;
+SELECT outcome AS register_old_parent FROM old_parent;
+                                           register_old_parent                                            
+----------------------------------------------------------------------------------------------------------
+ helix: partition public.up_old_1 of public.up_old is registered on its own; keep using that registration
+(1 row)
+
+RESET helix.tenant;
