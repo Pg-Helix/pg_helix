@@ -94,16 +94,16 @@ SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('k9-model:rev1', 300) AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"v"');
 ERROR:  helix: invalid_value: this binding takes a JSON array of 3 numbers
-CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 109 at RAISE
+CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 114 at RAISE
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[1, 2]');
 ERROR:  helix: invalid_value: this binding takes a JSON array of 3 numbers
-CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 109 at RAISE
+CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 114 at RAISE
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[1, "2", 3]');
 ERROR:  helix: invalid_value: this binding takes a JSON array of 3 numbers
-CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 109 at RAISE
+CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 114 at RAISE
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', NULL);
 ERROR:  helix: invalid_value: this binding takes a JSON array of 3 numbers
-CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 109 at RAISE
+CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 114 at RAISE
 RESET ROLE;
 SELECT completed_at IS NULL AS still_open, lease_epoch = :lease_epoch AS still_leased FROM helix_ai.job WHERE job_id = :'job_id';
  still_open | still_leased 

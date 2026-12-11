@@ -11,7 +11,7 @@
 - Tenant membership: `helix_ai.tenant_member (tenant, member regrole)` lists which roles may act for which tenant (a NULL member for every role). Managed by the extension owner or a superuser.
 - Tracked columns: `register_source(..., p_columns name[])`. The digest covers the key and those columns only, so changes to other columns queue nothing, and `get_job_input` returns only the key and those columns.
 - Worker grants: `helix_ai.worker_grant (member, tenant, target_model)`, NULL matching anything. `claim_job` returns only granted jobs; `get_job_input` and `publish_result` refuse others, and `fail_job` returns false.
-- `backfill(source_id, batch)` queues a registered table's existing rows (those with no value or job yet) in batches; call it until it returns 0.
+- `backfill(source_id, batch)` queues a registered table's existing rows (those with no value yet, or whose value was marked deleted while the row was away) in batches; call it until it returns 0.
 - `examples/worker.py`, a reference worker (Python, psycopg 3), and `examples/docker-quickstart.sh`, which runs the quickstart and the worker in Docker with one command. CI runs the worker.
 - `helix_ai.check_install()` lists install problems: owner flags, objects not owned by the owner, internal functions executable by PUBLIC, registered tables that are gone or whose helix triggers are missing, disabled or call another function. Not granted to PUBLIC.
 - `job.closed_reason` (`done`, `superseded`, `tombstoned`, `dead_lettered`, or the outcome `publish_result` refused it with) and `job.last_error`. A dead-lettered job now also gets `completed_at`.
@@ -38,13 +38,17 @@
 - The post-install ownership script accepted a `helix_owner` with `BYPASSRLS` or `SUPERUSER`, for which row-level security never applies. It now refuses one.
 - `register_source` treated any trigger named `helix_ai_capture` or `helix_ai_no_truncate` as helix's own, even disabled or calling another function, leaving changes uncaptured. It now refuses such a table.
 - Schema changes that broke capture silently are refused on a registered table: dropping or changing its primary key, renaming a key column, renaming or dropping a tracked column, renaming the table, moving it to another schema or renaming its schema. Dropping a registered table now removes its registrations. Partitions created or attached later get the `TRUNCATE` guard, and detaching or dropping a partition marks its rows' values `deleted`. A second tenant registering the same table gets a clear error.
-- Performance: under `helix_ai.derived_value`'s row-level security, PostgreSQL could not use the key index (jsonb `=` is not leakproof), so every captured write, `publish_result`, `get_job_input` and point read of `<table>_ai` scanned all of a registration's values (a write took 15 ms at 200,000 rows and grew with the table). Keyed lookups now go through an indexed text copy of the key: about 1 ms per write and 0.8 ms per point read at that size.
+- Performance: under `helix_ai.derived_value`'s row-level security, PostgreSQL could not use the key index (jsonb `=` is not leakproof), so every captured write, `publish_result`, `get_job_input` and point read of `<table>_ai` scanned all of a registration's values (in one manual measurement, a write took 15 ms at 200,000 rows and grew with the table). Keyed lookups now go through an indexed text copy of the key (about 1 ms per write and 0.8 ms per point read in the same measurement); `k11_key_index` checks the plan uses the index.
+- A worker whose lease had expired could still publish until another worker claimed the job again. `publish_result`, `get_job_input` and `fail_job` now refuse an expired lease.
+- `ALTER TABLE ... DISABLE TRIGGER` and `DROP TRIGGER` of helix's triggers on a registered table silently stopped capture; they are refused now.
+- helix's functions set `search_path` without `pg_temp` last, so a session's temporary table named like a built-in type could break them in that session; `pg_temp` is now searched last.
 - Every write queued another job, and a job that could no longer publish (superseded, its row deleted, or refused by `publish_result`) stayed open: it was claimed again after each lease until it was dead-lettered. Such jobs are now closed; a worker still holding one gets `stale_source` or `tombstoned`, a retried publish gets the same outcome, and a refused row that still needs a value gets a new job.
 - `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
 - CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
 
 ### Known limitations
 
+- Changes applied with `session_replication_role = replica` (logical replication apply) are not captured.
 - One tenant per registered table, and `<table>_ai` shows the first registration of it.
 - A key column's type can still change if `<table>_ai` is dropped first.
 - `backfill` re-walks the rows it already queued on each call.

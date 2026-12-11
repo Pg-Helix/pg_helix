@@ -35,6 +35,11 @@ SELECT helix_ai.register_source('public', 'k6_a_docs', 'k6-model', 'rev1', 'pipe
 INSERT INTO public.k6_a_docs VALUES (1, 'a');
 SELECT id, ai_status FROM public.k6_a_docs_ai;
 SELECT table_name FROM helix_ai.status ORDER BY 1;
+-- A temporary table named like a built-in type does not shadow it inside
+-- helix's functions (pg_temp is searched last).
+CREATE TEMP TABLE text (x int);
+INSERT INTO public.k6_a_docs VALUES (2, 'b');
+DROP TABLE pg_temp.text;
 RESET helix.tenant;
 RESET ROLE;
 

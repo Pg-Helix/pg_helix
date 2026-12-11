@@ -102,6 +102,25 @@ SELECT helix_ai.request_refresh(:k5_source_id, '{"id": 4}') IS NOT NULL AS refre
 SELECT closed_reason, attempts FROM helix_ai.job
 WHERE source_id = :k5_source_id AND source_key = '{"id": "4"}' ORDER BY created_at, attempts DESC;
 
+-- A lease past its deadline is over even before anyone claims the job
+-- again: its worker can neither read the input nor publish.
+INSERT INTO public.k5_docs VALUES (5, 'expires');
+SET ROLE helix_worker;
+SELECT j.* FROM helix_ai.claim_job('k5-model:rev1', 300) AS j \gset exp_
+RESET ROLE;
+UPDATE helix_ai.job SET deadline = now() - interval '1 second' WHERE job_id = :'exp_job_id';
+SET ROLE helix_worker;
+SELECT helix_ai.get_job_input(:'exp_job_id', :exp_lease_epoch);
+SELECT helix_ai.publish_result(:'exp_job_id', :exp_lease_epoch, :'exp_source_digest', :'exp_target_model', :'exp_pipeline_version', '"late"') AS expired_publish;
+SELECT helix_ai.fail_job(:'exp_job_id', :exp_lease_epoch, 'too late', 0) AS expired_fail;
+RESET ROLE;
+
+-- A write rolled back queues nothing: capture is part of its transaction.
+BEGIN;
+INSERT INTO public.k5_docs VALUES (6, 'rolled back');
+ROLLBACK;
+SELECT count(*) AS jobs_for_rolled_back_row FROM helix_ai.job WHERE source_id = :k5_source_id AND source_key = '{"id": "6"}';
+
 -- purge_jobs: only the owner (no grant) removes closed and dead-lettered jobs.
 SET ROLE helix_worker;
 SELECT helix_ai.purge_jobs('0 seconds');

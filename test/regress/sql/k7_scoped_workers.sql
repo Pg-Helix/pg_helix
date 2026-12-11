@@ -48,6 +48,14 @@ SELECT helix_ai.publish_result(:'b_job_id', :b_lease_epoch, 'guessed-digest', :'
 SELECT helix_ai.fail_job(:'b_job_id', :b_lease_epoch, 'x', 0) AS failed;
 RESET ROLE;
 
+-- A grant for one model gives nothing for another.
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('k7_worker', 'k7-b', 'k7-other-model:rev1');
+SET ROLE k7_worker;
+SELECT helix_ai.claim_job('k7-model:rev1', 300) IS NULL AS other_model_grant_claims_nothing;
+SELECT helix_ai.get_job_input(:'b_job_id', :b_lease_epoch);
+RESET ROLE;
+DELETE FROM helix_ai.worker_grant WHERE member = 'k7_worker'::regrole AND target_model = 'k7-other-model:rev1';
+
 -- Granted k7-b for any model: it now receives the key and tracked column
 -- only, never the ssn.
 INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('k7_worker', 'k7-b', NULL);
