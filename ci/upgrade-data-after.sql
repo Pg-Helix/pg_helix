@@ -72,3 +72,6 @@ SELECT tenant, member FROM helix_ai.tenant_member ORDER BY 1, 2;
 -- Nor were workers scoped: one grant for every role, tenant and model, so
 -- the claims above still worked.
 SELECT member, tenant, target_model FROM helix_ai.worker_grant;
+
+-- The disabled trigger the upgrade warned about.
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%up_off%';

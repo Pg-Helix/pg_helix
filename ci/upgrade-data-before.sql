@@ -96,6 +96,12 @@ DROP TABLE public.up_gone CASCADE;
 CREATE TABLE public.up_lease AS SELECT * FROM helix_ai.claim_job('up-day-model:rev1', 3600);
 SELECT count(*) AS leased FROM public.up_lease;
 
+-- A capture trigger someone disabled and never enabled again: the upgrade
+-- reports it rather than stopping.
+CREATE TABLE public.up_off (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_off', 'up-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_off;
+ALTER TABLE public.up_off DISABLE TRIGGER helix_ai_capture;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id

@@ -39,6 +39,15 @@ DO $$
 DECLARE
     r record;
 BEGIN
+    -- Row-level security never applies to a superuser or a BYPASSRLS role:
+    -- owned by one, helix's SECURITY DEFINER functions would see every
+    -- tenant's rows. Refuse rather than install that silently (0.2.0).
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                   WHERE rolname = 'helix_owner' AND NOT rolsuper AND NOT rolbypassrls) THEN
+        RAISE EXCEPTION 'helix: role helix_owner must exist and be NOSUPERUSER NOBYPASSRLS'
+            USING HINT = 'CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; (or ALTER ROLE helix_owner NOSUPERUSER NOBYPASSRLS;), then run this script again.';
+    END IF;
+
     EXECUTE 'ALTER SCHEMA helix_ai OWNER TO helix_owner';
 
     FOR r IN

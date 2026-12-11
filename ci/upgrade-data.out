@@ -142,6 +142,16 @@ SELECT count(*) AS leased FROM public.up_lease;
       1
 (1 row)
 
+-- A capture trigger someone disabled and never enabled again: the upgrade
+-- reports it rather than stopping.
+CREATE TABLE public.up_off (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_off', 'up-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_off;
+ registered_off 
+----------------
+ t
+(1 row)
+
+ALTER TABLE public.up_off DISABLE TRIGGER helix_ai_capture;
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
@@ -187,6 +197,8 @@ ORDER BY 1, 2;
 WARNING:  helix upgrade: source 9 (public.up_gone) left as it is: the table no longer exists
 WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
 WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
+WARNING:  helix upgrade: source 10 (public.up_off): helix: trigger helix_ai_capture on public.up_off is disabled
+HINT:  Enable or drop that trigger, then call register_source again; SELECT * FROM helix_ai.check_install() lists it.
 WARNING:  helix upgrade: every role that can execute claim_job may still work every job, as in 0.1.0
 HINT:  Grant your worker roles the tenants and models they serve (INSERT INTO helix_ai.worker_grant), then DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND tenant IS NULL AND target_model IS NULL.
 WARNING:  helix upgrade: every role may still act for tenant(s) 'up', as in 0.1.0
@@ -370,5 +382,12 @@ SELECT member, tenant, target_model FROM helix_ai.worker_grant;
  member | tenant | target_model 
 --------+--------+--------------
         |        | 
+(1 row)
+
+-- The disabled trigger the upgrade warned about.
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%up_off%';
+                               problem                               
+---------------------------------------------------------------------
+ trigger helix_ai_capture on public.up_off (source <id>) is disabled
 (1 row)
 
