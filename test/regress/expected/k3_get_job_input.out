@@ -21,7 +21,7 @@ SELECT :'fetched_input'::jsonb AS fetched;
 -- Wrong lease_epoch: rejected even though the job_id is correct.
 SELECT helix_ai.get_job_input(:'job_id', :lease_epoch + 1);
 ERROR:  helix: lease_invalid: job is not currently leased at epoch 2
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 24 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 28 at RAISE
 RESET ROLE;
 -- A dead-lettered job's lease is no longer valid, even presenting the
 -- epoch it actually held.
@@ -39,7 +39,7 @@ SELECT helix_ai.claim_job('embed-v1:jobinput-rev', 30, 1) IS NULL AS exhausted;
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'dl_job_id', :dl_lease_epoch);
 ERROR:  helix: lease_invalid: job is not currently leased at epoch 1
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 24 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 28 at RAISE
 RESET ROLE;
 -- A row over the 1 MiB bound is rejected outright, not silently truncated.
 INSERT INTO public.k3_input VALUES (3, repeat('x', 1100000));
@@ -47,7 +47,7 @@ SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-v1:jobinput-rev') AS j \gset
 SELECT helix_ai.get_job_input(:'job_id', :lease_epoch);
 ERROR:  helix: input_too_large: source row for this job exceeds the 1 MiB bound
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 63 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 73 at RAISE
 RESET ROLE;
 -- Handoff-review finding #3 (2026-10-22): an UNCLAIMED job's lease_epoch
 -- is 0, the never-claimed default -- not an acquired lease, even though
@@ -59,7 +59,7 @@ SELECT helix_ai.request_refresh(:k3_input_source_id, jsonb_build_object('id', '4
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'unclaimed_job_id', 0);
 ERROR:  helix: lease_invalid: job is not currently leased at epoch 0
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 24 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 28 at RAISE
 RESET ROLE;
 -- Drain the still-unclaimed job above before the next case, or it would be
 -- claimed by the claim_job('embed-v1:jobinput-rev') call below instead of
@@ -93,7 +93,7 @@ INSERT INTO public.k3_input VALUES (5, 'replacement-content');
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'stale_job_id', :stale_epoch);
 ERROR:  helix: stale_source: this job's source row has changed since it was issued
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 19 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 23 at RAISE
 RESET ROLE;
 -- get_job_input and publish_result set helix.tenant to the job's tenant
 -- for the rest of the calling transaction, and no longer (README "Workers").

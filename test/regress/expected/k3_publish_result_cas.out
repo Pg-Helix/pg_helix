@@ -106,4 +106,4 @@ INSERT INTO public.k3_docs VALUES (4, 'delta');
 SELECT j.* FROM helix_ai.claim_job('embed-v1:rev1') AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, 'wrong-digest', :'target_model', :'pipeline_version', '"x"');
 ERROR:  helix: expected_* parameters do not match the job identified by p_job_id; publish_result must be called with exactly what claim_job returned for this job
-CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 19 at RAISE
+CONTEXT:  PL/pgSQL function publish_result(uuid,integer,text,text,text,jsonb) line 24 at RAISE

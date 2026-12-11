@@ -32,3 +32,4 @@ GRANT EXECUTE ON FUNCTION helix_ai.fail_job(uuid, integer, text, integer) TO hel
 GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
 
 INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('cc-tenant', 'helix_app');
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_worker', NULL, NULL);

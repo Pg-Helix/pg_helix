@@ -43,6 +43,9 @@ ALTER DEFAULT PRIVILEGES
 -- every role, so the examples need no further grant.
 INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('demo', 'helix_app');
 INSERT 0 1
+-- Worker grants: helix_worker may work tenant 'demo''s jobs for any model.
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_worker', 'demo', NULL);
+INSERT 0 1
 -- 1. Naive: a queue table, and workers that write back by primary key.
 CREATE TABLE public.naive_docs (id bigint PRIMARY KEY, body text, embedding text);
 CREATE TABLE

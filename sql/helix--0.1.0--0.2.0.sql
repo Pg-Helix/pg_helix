@@ -68,6 +68,24 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai._row_digest(record) FROM PUBLIC;
 
+CREATE FUNCTION helix_ai._digest_sql(p_key_columns name[], p_tracked name[], p_relid oid, p_alias text)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$
+    SELECT format('helix_ai._row_digest(ROW(%s))', string_agg(format('%s.%I', p_alias, c.col), ', ' ORDER BY c.ord))
+    FROM (
+        SELECT a.attname AS col, a.attnum::bigint AS ord FROM pg_catalog.pg_attribute a
+        WHERE p_tracked IS NULL AND a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT k.col, k.ord FROM unnest(p_key_columns || p_tracked) WITH ORDINALITY AS k(col, ord)
+        WHERE p_tracked IS NOT NULL
+    ) c
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._digest_sql(name[], name[], oid, text) FROM PUBLIC;
+
 CREATE FUNCTION helix_ai._caller()
 RETURNS text
 LANGUAGE sql
@@ -156,6 +174,41 @@ ALTER POLICY derived_value_tenant_isolation ON helix_ai.derived_value
     WITH CHECK (tenant = current_setting('helix.tenant', true)
            AND (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai')
                 OR (SELECT helix_ai._is_member(current_setting('helix.tenant', true)))));
+
+-- Tracked columns (0.2.0); NULL keeps the whole row, as in 0.1.0.
+ALTER TABLE helix_ai.source ADD COLUMN tracked_columns name[];
+
+-- Worker grants (0.2.0): which roles may work which tenant's jobs for
+-- which model. A NULL column matches anything: (NULL, NULL, NULL) lets any
+-- role that can execute claim_job work every job, as in 0.1.0. Roles are
+-- stored by OID and checked as in tenant_member. Only the extension owner
+-- or a superuser edits this table.
+CREATE TABLE helix_ai.worker_grant (
+    member       regrole,
+    tenant       text,
+    target_model text,
+    UNIQUE NULLS NOT DISTINCT (member, tenant, target_model)
+);
+
+-- _may_work: may the session's role work a job of p_tenant for p_model?
+CREATE FUNCTION helix_ai._may_work(p_tenant text, p_model text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, helix_ai
+AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM helix_ai.worker_grant g
+        WHERE (g.tenant IS NULL OR g.tenant = p_tenant)
+          AND (g.target_model IS NULL OR g.target_model = p_model)
+          AND (g.member IS NULL
+               OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                          WHERE r.oid = g.member
+                            AND pg_catalog.pg_has_role(helix_ai._caller(), r.oid, 'USAGE')))
+    )
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._may_work(text, text) FROM PUBLIC;
 
 CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
 RETURNS text[]
@@ -374,19 +427,16 @@ BEGIN
             END IF;
         END IF;
 
-        IF r.relid = TG_RELID THEN
+        IF r.relid = TG_RELID AND v_source.tracked_columns IS NULL THEN
             v_digest := helix_ai._row_digest(NEW);
         ELSE
             -- The digest is of the row as the registered table returns it
             -- (what request_refresh and get_job_input read): a partition's
-            -- columns can be in another order, so NEW's own text differs.
-            -- ponytail: catalog read + EXECUTE per row per registration on
-            -- partitioned tables; cache the column list if bulk loads need it.
-            EXECUTE format('SELECT helix_ai._row_digest(ROW(%s)::%s)',
-                (SELECT string_agg(format('($1).%I', a.attname), ', ' ORDER BY a.attnum)
-                 FROM pg_catalog.pg_attribute a
-                 WHERE a.attrelid = r.relid AND a.attnum > 0 AND NOT a.attisdropped),
-                r.relid::regclass)
+            -- columns can be in another order, so NEW's own text differs;
+            -- with tracked columns, it covers the key and those only.
+            -- ponytail: catalog read + EXECUTE per row per registration;
+            -- cache the expression if bulk loads need it.
+            EXECUTE 'SELECT ' || helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, r.relid, '($1)')
             INTO v_digest USING NEW;
         END IF;
 
@@ -441,14 +491,17 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION helix_ai.register_source(
+-- register_source gains p_columns (0.2.0): a new signature, so drop the old one.
+DROP FUNCTION helix_ai.register_source(name, name, text, text, text, integer, text);
+CREATE FUNCTION helix_ai.register_source(
     p_schema           name,
     p_table            name,
     p_model_id         text,
     p_model_revision   text,
     p_pipeline_version text,
     p_dims             integer DEFAULT NULL,
-    p_metric           text DEFAULT NULL
+    p_metric           text DEFAULT NULL,
+    p_columns          name[] DEFAULT NULL
 ) RETURNS bigint
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -461,6 +514,7 @@ DECLARE
     v_id          bigint;
     v_existing    helix_ai.source%ROWTYPE;
     v_part        regclass;
+    v_tracked     name[];
 BEGIN
     v_tenant := helix_ai._tenant();
     IF v_tenant IS NULL THEN
@@ -516,6 +570,25 @@ BEGIN
     END IF;
     PERFORM helix_ai._key_types(v_relid, v_key_columns);
 
+    -- Tracked columns (0.2.0): stored in column order, without the key
+    -- columns (always part of the digest). Every name must be a column.
+    IF p_columns IS NOT NULL THEN
+        IF EXISTS (SELECT 1 FROM unnest(p_columns) AS c(col)
+                   WHERE c.col IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_attribute a
+                       WHERE a.attrelid = v_relid AND a.attname = c.col AND a.attnum > 0 AND NOT a.attisdropped)) THEN
+            RAISE EXCEPTION 'helix: p_columns % names a column %.% does not have', p_columns, p_schema, p_table;
+        END IF;
+        SELECT COALESCE(array_agg(a.attname ORDER BY a.attnum), '{}') INTO v_tracked
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped
+          AND a.attname = ANY (p_columns) AND NOT a.attname = ANY (v_key_columns);
+        IF v_tracked = '{}' THEN
+            -- The key alone never changes: the value would never go stale.
+            RAISE EXCEPTION 'helix: p_columns must name at least one column of %.% besides its key', p_schema, p_table;
+        END IF;
+    END IF;
+
     -- Idempotent under a concurrent duplicate call for the exact same
     -- binding: ON CONFLICT DO NOTHING + a fallback SELECT, rather than
     -- letting the unique_violation propagate. A caller that catches that
@@ -523,8 +596,8 @@ BEGIN
     -- "current transaction is aborted" instead of finding the row --
     -- fixed here, once, for every caller, rather than requiring a
     -- SAVEPOINT in each one.
-    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version)
-    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version)
+    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version, tracked_columns)
+    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version, v_tracked)
     ON CONFLICT (tenant, schema_name, table_name, model_id, model_revision, pipeline_version) DO NOTHING
     RETURNING id INTO v_id;
 
@@ -539,8 +612,9 @@ BEGIN
         IF NOT FOUND THEN
             RAISE EXCEPTION 'helix: register_source for %.% conflicted with an existing binding that is not visible; retry', p_schema, p_table;
         END IF;
-        IF (v_existing.dims, v_existing.metric, v_existing.key_columns) IS DISTINCT FROM (p_dims, p_metric, v_key_columns) THEN
-            RAISE EXCEPTION 'helix: %.% is already registered for this model/revision/pipeline with different dims, metric or key columns',
+        IF (v_existing.dims, v_existing.metric, v_existing.key_columns, v_existing.tracked_columns)
+           IS DISTINCT FROM (p_dims, p_metric, v_key_columns, v_tracked) THEN
+            RAISE EXCEPTION 'helix: %.% is already registered for this model/revision/pipeline with different dims, metric, key columns or tracked columns',
                 p_schema, p_table;
         END IF;
         v_id := v_existing.id;
@@ -555,6 +629,9 @@ BEGIN
     RETURN v_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION helix_ai.register_source(name, name, text, text, text, integer, text, name[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai.register_source(name, name, text, text, text, integer, text, name[]) TO PUBLIC;
 
 CREATE OR REPLACE FUNCTION helix_ai._ensure_capture_trigger(p_schema name, p_table name)
 RETURNS void
@@ -661,7 +738,8 @@ BEGIN
         v_conds := v_conds || format('%I = %L', v_col, p_source_key ->> v_col);
     END LOOP;
 
-    v_lookup := format('SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
+    v_lookup := format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
+        helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, 't'),
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '));
 
     EXECUTE v_lookup INTO v_digest, v_key USING v_source.key_columns;
@@ -751,6 +829,10 @@ BEGIN
     -- message that echoed it could never match a fixed expected-output
     -- fixture across runs.
     SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
+    -- First, before any answer that depends on the job's state.
+    IF v_job.job_id IS NOT NULL AND NOT helix_ai._may_work(v_job.tenant, v_job.target_model) THEN
+        RAISE EXCEPTION 'helix: not_granted: % may not work this job (helix_ai.worker_grant)', helix_ai._caller();
+    END IF;
     IF p_lease_epoch IS NOT NULL AND p_lease_epoch > 0 AND v_job.lease_epoch = p_lease_epoch
        AND v_job.closed_reason IN ('superseded', 'tombstoned') THEN
         RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
@@ -782,7 +864,13 @@ BEGIN
         v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT to_jsonb(t), helix_ai._row_digest(t) FROM %I.%I AS t WHERE %s',
+    -- The key and tracked columns only (0.2.0), or the whole row.
+    EXECUTE format('SELECT %s, %s FROM %I.%I AS t WHERE %s',
+        CASE WHEN v_source.tracked_columns IS NULL THEN 'to_jsonb(t)'
+             ELSE format('(SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(to_jsonb(t)) AS e WHERE e.key = ANY (%L::text[]))',
+                         v_source.key_columns || v_source.tracked_columns) END,
+        helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns,
+            format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, 't'),
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
     INTO v_input, v_digest;
 
@@ -825,13 +913,25 @@ SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai
 AS $$
 DECLARE
-    v_job_id uuid;
-    v_job    helix_ai.job%ROWTYPE;
+    v_job_id      uuid;
+    v_job         helix_ai.job%ROWTYPE;
+    v_all_tenants boolean;
+    v_tenants     text[];
 BEGIN
     -- A lease of 0 or a huge one, or a retry budget of 0, is a caller bug
     -- that would make jobs unclaimable or stuck: clamp to sane bounds.
     p_lease_seconds := least(greatest(coalesce(p_lease_seconds, 30), 1), 3600);
     p_max_attempts := least(greatest(coalesce(p_max_attempts, 5), 1), 100);
+
+    -- The tenants this role may work for this model, once per call rather
+    -- than once per job scanned (same rule as _may_work).
+    SELECT COALESCE(bool_or(g.tenant IS NULL), false), array_agg(g.tenant) FILTER (WHERE g.tenant IS NOT NULL)
+    INTO v_all_tenants, v_tenants
+    FROM helix_ai.worker_grant g
+    WHERE (g.target_model IS NULL OR g.target_model = p_target_model)
+      AND (g.member IS NULL
+           OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                      WHERE r.oid = g.member AND pg_catalog.pg_has_role(helix_ai._caller(), r.oid, 'USAGE')));
 
     SELECT job_id INTO v_job_id
     FROM helix_ai.job
@@ -839,6 +939,8 @@ BEGIN
       AND NOT dead_letter
       AND target_model = p_target_model
       AND (deadline IS NULL OR deadline < now())
+      -- Only jobs of tenants this role is granted for this model (0.2.0).
+      AND (v_all_tenants OR tenant = ANY (v_tenants))
     ORDER BY created_at
     FOR UPDATE SKIP LOCKED
     LIMIT 1;
@@ -904,6 +1006,11 @@ BEGIN
     SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
     IF v_job.job_id IS NULL THEN
         RETURN 'stale_lease';
+    END IF;
+    -- First, before any answer that depends on the job's state (the
+    -- expected_* check below would confirm a guessed digest).
+    IF NOT helix_ai._may_work(v_job.tenant, v_job.target_model) THEN
+        RAISE EXCEPTION 'helix: not_granted: % may not work this job (helix_ai.worker_grant)', helix_ai._caller();
     END IF;
 
     IF v_job.source_digest IS DISTINCT FROM p_expected_digest
@@ -1044,7 +1151,8 @@ BEGIN
         lease_epoch = lease_epoch + 1,
         deadline = now() + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
     WHERE job_id = p_job_id AND completed_at IS NULL AND NOT dead_letter
-      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch;
+      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch
+      AND helix_ai._may_work(tenant, target_model);
     RETURN FOUND;
 END;
 $$;
@@ -1304,8 +1412,8 @@ WHERE job_id IN (
 CREATE UNIQUE INDEX job_one_open_per_key ON helix_ai.job (source_id, source_key)
     WHERE completed_at IS NULL AND NOT dead_letter;
 
--- 0.1.0 let any role act for any tenant. Keep that for the tenants already
--- registered, so the upgrade does not stop every write, and say so.
+-- 0.1.0 let any role act for any tenant, and any worker work any job. Keep
+-- that, so the upgrade does not stop every write or worker, and say so.
 DO $$
 DECLARE
     v_tenants text;
@@ -1317,6 +1425,9 @@ BEGIN
         RETURNING tenant
     )
     SELECT string_agg(quote_literal(tenant), ', ' ORDER BY tenant) INTO v_tenants FROM added;
+    INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES (NULL, NULL, NULL);
+    RAISE WARNING 'helix upgrade: every role that can execute claim_job may still work every job, as in 0.1.0'
+        USING HINT = 'Grant your worker roles the tenants and models they serve (INSERT INTO helix_ai.worker_grant), then DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND tenant IS NULL AND target_model IS NULL.';
     IF v_tenants IS NOT NULL THEN
         RAISE WARNING 'helix upgrade: every role may still act for tenant(s) %, as in 0.1.0', v_tenants
             USING HINT = 'Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.';

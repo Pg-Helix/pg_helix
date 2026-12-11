@@ -109,6 +109,9 @@ SELECT t, 'helix_app' FROM unnest(ARRAY[
     'acme', 'other-tenant', 'status-tenant', 'injection-tenant', 'registrar-tenant', 'revoked-tenant',
     'k3-tenant', 'refresh-auth-tenant', 'revcheck-tenant', 'revcheck-other-tenant',
     'cap-tenant', 'cap-other-tenant', 'k4-tenant', 'k5-tenant']) AS t;
+-- Worker grants (0.2.0): helix_worker may work every tenant's jobs for
+-- every model here; k7_scoped_workers tests narrower grants.
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_worker', NULL, NULL);
 SELECT helix_ai.version();
  version 
 ---------
