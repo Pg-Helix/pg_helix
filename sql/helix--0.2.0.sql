@@ -154,7 +154,7 @@ RETURNS text
 LANGUAGE sql
 STABLE
 PARALLEL SAFE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$ SELECT $1::text $$;
 
@@ -167,7 +167,7 @@ CREATE FUNCTION helix_ai._row_digest(row_value record)
 RETURNS text
 LANGUAGE plpgsql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 BEGIN
@@ -186,7 +186,7 @@ CREATE FUNCTION helix_ai._digest_sql(p_key_columns name[], p_tracked name[], p_r
 RETURNS text
 LANGUAGE sql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT format('helix_ai._row_digest(ROW(%s))', string_agg(format('%s.%I', p_alias, c.col), ', ' ORDER BY c.ord))
     FROM (
@@ -211,7 +211,7 @@ RETURNS text
 LANGUAGE sql
 STABLE
 PARALLEL SAFE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text ELSE current_setting('role') END $$;
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
@@ -241,7 +241,7 @@ LANGUAGE sql
 STABLE
 PARALLEL SAFE
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     SELECT EXISTS (
         SELECT 1 FROM helix_ai.tenant_member tm
@@ -262,7 +262,7 @@ CREATE FUNCTION helix_ai._tenant()
 RETURNS text
 LANGUAGE plpgsql
 STABLE
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_tenant text := NULLIF(current_setting('helix.tenant', true), '');
@@ -321,7 +321,7 @@ CREATE FUNCTION helix_ai._may_work(p_tenant text, p_model text)
 RETURNS boolean
 LANGUAGE sql
 STABLE
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     SELECT EXISTS (
         SELECT 1 FROM helix_ai.worker_grant g
@@ -350,7 +350,7 @@ CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
 RETURNS text[]
 LANGUAGE plpgsql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_types     text[];
@@ -396,7 +396,7 @@ CREATE FUNCTION helix_ai._check_key(p_key_columns name[], p_key jsonb)
 RETURNS void
 LANGUAGE plpgsql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
     IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
@@ -421,7 +421,7 @@ CREATE FUNCTION helix_ai._source_key_expr(p_relid oid, key_columns name[], alias
 RETURNS text
 LANGUAGE sql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT 'jsonb_build_object(' || string_agg(
         CASE WHEN k.typ IN ('smallint', 'integer', 'bigint', 'numeric', 'text', 'character varying', 'pg_catalog.bpchar',
@@ -446,7 +446,7 @@ CREATE FUNCTION helix_ai._create_enriched_view(p_source_id bigint)
 RETURNS void
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_source helix_ai.source%ROWTYPE;
@@ -512,7 +512,7 @@ CREATE FUNCTION helix_ai.register_source(
 ) RETURNS bigint
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_tenant      text;
@@ -733,7 +733,7 @@ CREATE UNIQUE INDEX job_one_open_per_key ON helix_ai.job (source_id, source_key)
 CREATE FUNCTION helix_ai._row_key_jsonb(key_columns name[], row_value record)
 RETURNS jsonb
 LANGUAGE plpgsql
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
@@ -762,7 +762,7 @@ CREATE FUNCTION helix_ai._canon_key(p_relid oid, p_key_columns name[], p_key jso
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_expr text;
@@ -789,7 +789,7 @@ REVOKE ALL ON FUNCTION helix_ai._canon_key(oid, name[], jsonb) FROM PUBLIC;
 CREATE FUNCTION helix_ai._tombstone_key(p_source_id bigint, p_tenant text, p_key jsonb)
 RETURNS void
 LANGUAGE sql
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, value, source_digest, generated_at)
     VALUES (p_source_id, p_tenant, p_key, 'deleted', NULL, NULL, now())
@@ -810,7 +810,7 @@ REVOKE ALL ON FUNCTION helix_ai._tombstone_key(bigint, text, jsonb) FROM PUBLIC;
 CREATE FUNCTION helix_ai._enqueue(p_source helix_ai.source, p_key jsonb, p_digest text, p_generation bigint, p_fresh boolean)
 RETURNS uuid
 LANGUAGE plpgsql
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_job_id uuid;
@@ -861,7 +861,7 @@ REVOKE ALL ON FUNCTION helix_ai._enqueue(helix_ai.source, jsonb, text, bigint, b
 CREATE FUNCTION helix_ai._capture_change() RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
@@ -982,7 +982,7 @@ REVOKE ALL ON FUNCTION helix_ai._capture_change() FROM PUBLIC;
 CREATE FUNCTION helix_ai._reject_truncate() RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 BEGIN
     -- A table detached from a registered table keeps this trigger, but is
@@ -1009,7 +1009,7 @@ CREATE FUNCTION helix_ai._trigger_problem(t pg_catalog.pg_trigger)
 RETURNS text
 LANGUAGE sql
 STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT CASE
         WHEN t.tgfoid <> CASE t.tgname WHEN 'helix_ai_capture' THEN 'helix_ai._capture_change()'::regprocedure
@@ -1028,7 +1028,7 @@ CREATE FUNCTION helix_ai._ensure_capture_trigger(p_schema name, p_table name)
 RETURNS void
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_part    regclass;
@@ -1110,7 +1110,7 @@ CREATE FUNCTION helix_ai.check_install()
 RETURNS TABLE (problem text)
 LANGUAGE sql
 STABLE
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     WITH owner AS (
         SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls
@@ -1200,7 +1200,7 @@ CREATE FUNCTION helix_ai.request_refresh(p_source_id bigint, p_source_key jsonb)
 RETURNS uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_source     helix_ai.source%ROWTYPE;
@@ -1326,7 +1326,7 @@ CREATE FUNCTION helix_ai.backfill(p_source_id bigint, p_batch integer DEFAULT 10
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_source     helix_ai.source%ROWTYPE;
@@ -1406,7 +1406,7 @@ CREATE FUNCTION helix_ai.claim_job(p_target_model text, p_lease_seconds integer 
 RETURNS helix_ai.job
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_job_id      uuid;
@@ -1509,7 +1509,7 @@ CREATE FUNCTION helix_ai.publish_result(
 ) RETURNS helix_ai.publish_outcome
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_job       helix_ai.job%ROWTYPE;
@@ -1588,6 +1588,11 @@ BEGIN
                 THEN v_job.closed_reason
             ELSE 'stale_lease' END::helix_ai.publish_outcome;
     END IF;
+    -- A lease past its deadline is over even before another worker
+    -- claims the job again (0.2.0; 0.1.0 accepted it until then).
+    IF v_job.deadline < now() THEN
+        RETURN 'stale_lease';
+    END IF;
 
     SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
     IF (v_source.model_id || ':' || v_source.model_revision) IS DISTINCT FROM p_expected_model THEN
@@ -1641,7 +1646,7 @@ CREATE FUNCTION helix_ai.fail_job(p_job_id uuid, p_lease_epoch integer, p_error 
 RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 BEGIN
     UPDATE helix_ai.job
@@ -1650,7 +1655,7 @@ BEGIN
         lease_epoch = lease_epoch + 1,
         deadline = now() + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
     WHERE job_id = p_job_id AND completed_at IS NULL AND NOT dead_letter
-      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch
+      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch AND deadline >= now()
       AND helix_ai._may_work(tenant, target_model);
     RETURN FOUND;
 END;
@@ -1665,7 +1670,7 @@ CREATE FUNCTION helix_ai.purge_jobs(p_older_than interval DEFAULT '7 days')
 RETURNS bigint
 LANGUAGE sql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     WITH gone AS (
         DELETE FROM helix_ai.job
@@ -1708,7 +1713,7 @@ CREATE FUNCTION helix_ai.get_job_input(p_job_id uuid, p_lease_epoch integer)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
@@ -1736,7 +1741,7 @@ BEGIN
     END IF;
     IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
        OR v_job.job_id IS NULL OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
-       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch THEN
+       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch OR v_job.deadline < now() THEN
         RAISE EXCEPTION 'helix: lease_invalid: job is not currently leased at epoch %', p_lease_epoch;
     END IF;
 
@@ -1808,7 +1813,7 @@ CREATE TABLE helix_ai.partition (
 CREATE FUNCTION helix_ai._sync_partitions(p_root regclass)
 RETURNS void
 LANGUAGE plpgsql
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_part  regclass;
@@ -1871,7 +1876,7 @@ REVOKE ALL ON FUNCTION helix_ai._sync_partitions(regclass) FROM PUBLIC;
 CREATE FUNCTION helix_ai._reconcile(p_source_id bigint)
 RETURNS bigint
 LANGUAGE plpgsql
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     v_source helix_ai.source%ROWTYPE;
@@ -1923,14 +1928,15 @@ CREATE FUNCTION helix_ai._guard_ddl()
 RETURNS event_trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
     c       record;
     s       record;
-    v_pk    name[];
-    v_gone  name[];
-    v_part  regclass;
+    v_pk      name[];
+    v_gone    name[];
+    v_part    regclass;
+    v_problem text;
 BEGIN
     FOR c IN
         SELECT DISTINCT d.command_tag, d.object_type, d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
@@ -1982,6 +1988,18 @@ BEGIN
                     USING HINT = 'Renaming or dropping a tracked column is not supported in 0.2.0.';
             END IF;
             PERFORM helix_ai._key_types(s.relid, s.key_columns);
+            -- ALTER TABLE ... DISABLE TRIGGER (or a replica-only or changed
+            -- helix trigger) would let changes through uncaptured.
+            SELECT format('%s on %s %s', t.tgname, t.tgrelid::regclass, helix_ai._trigger_problem(t)) INTO v_problem
+            FROM pg_catalog.pg_trigger t
+            WHERE t.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
+              AND (t.tgrelid = s.relid OR t.tgrelid IN (SELECT relid FROM pg_catalog.pg_partition_tree(s.relid)))
+              AND helix_ai._trigger_problem(t) IS NOT NULL
+            LIMIT 1;
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: %.% is registered: trigger %', s.schema_name, s.table_name, v_problem
+                    USING HINT = 'helix''s triggers must stay enabled and unchanged while a table is registered.';
+            END IF;
 
             -- Partitions added under it, or gone from it, at any level.
             IF s.relkind = 'p' THEN
@@ -2000,11 +2018,35 @@ CREATE FUNCTION helix_ai._guard_drop()
 RETURNS event_trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, helix_ai
+SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
-    v_root regclass;
+    v_root  regclass;
+    v_table regclass;
 BEGIN
+    -- DROP EXTENSION helix takes the triggers along: nothing to guard.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_dropped_objects() o
+               WHERE o.object_type = 'extension' AND o.object_identity = 'helix') THEN
+        RETURN;
+    END IF;
+    -- Dropping helix's trigger from a table that stays registered (or a
+    -- partition of one) would stop capture without a word.
+    SELECT to_regclass(format('%I.%I', o.address_names[1], o.address_names[2])) INTO v_table
+    FROM pg_catalog.pg_event_trigger_dropped_objects() o
+    WHERE o.object_type = 'trigger' AND o.address_names[3] IN ('helix_ai_capture', 'helix_ai_no_truncate')
+      AND to_regclass(format('%I.%I', o.address_names[1], o.address_names[2])) IS NOT NULL
+      AND EXISTS (SELECT 1 FROM helix_ai.source src
+                  JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+                  JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
+                  WHERE rel.oid = to_regclass(format('%I.%I', o.address_names[1], o.address_names[2]))
+                     OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(
+                                        to_regclass(format('%I.%I', o.address_names[1], o.address_names[2])))))
+    LIMIT 1;
+    IF v_table IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: % is registered: its helix triggers cannot be dropped', v_table
+            USING HINT = 'helix''s triggers must stay while a table is registered.';
+    END IF;
+
     DELETE FROM helix_ai.source src
     USING pg_catalog.pg_event_trigger_dropped_objects() t
     WHERE t.object_type = 'table' AND t.schema_name = src.schema_name AND t.object_name = src.table_name;

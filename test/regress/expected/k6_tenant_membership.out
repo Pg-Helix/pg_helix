@@ -73,6 +73,11 @@ SELECT table_name FROM helix_ai.status ORDER BY 1;
  k6_a_docs
 (1 row)
 
+-- A temporary table named like a built-in type does not shadow it inside
+-- helix's functions (pg_temp is searched last).
+CREATE TEMP TABLE text (x int);
+INSERT INTO public.k6_a_docs VALUES (2, 'b');
+DROP TABLE pg_temp.text;
 RESET helix.tenant;
 RESET ROLE;
 -- Membership adds no table privileges: a member without TRIGGER cannot

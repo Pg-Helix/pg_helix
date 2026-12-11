@@ -14,6 +14,11 @@ ALTER TABLE public.k10_docs DROP COLUMN body CASCADE;
 ALTER TABLE public.k10_docs RENAME TO k10_documents;
 CREATE SCHEMA k10_other;
 ALTER TABLE public.k10_docs SET SCHEMA k10_other;
+-- Disabling or dropping helix's triggers would let changes through.
+ALTER TABLE public.k10_docs DISABLE TRIGGER helix_ai_capture;
+ALTER TABLE public.k10_docs DISABLE TRIGGER ALL;
+DROP TRIGGER helix_ai_capture ON public.k10_docs;
+DROP TRIGGER helix_ai_no_truncate ON public.k10_docs;
 -- Refused by PostgreSQL itself: the <table>_ai view uses every column.
 ALTER TABLE public.k10_docs ALTER COLUMN id TYPE bigint;
 -- Allowed: changes that leave the key and tracked columns alone.

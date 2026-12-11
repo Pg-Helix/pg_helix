@@ -7,6 +7,12 @@ SET helix.tenant = 'k4-tenant';
 SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_docs%';
 
+-- The schema-change guard refuses tampering with helix's triggers
+-- (k10_ddl_guard); turned off here to make each problem check_install
+-- reports, as a superuser could, or as installs before 0.2.0 may have.
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
+ALTER EVENT TRIGGER helix_ai_guard_drop DISABLE;
+
 -- A disabled capture trigger: reported, and register_source refuses to
 -- treat the table as registered.
 ALTER TABLE public.k8_docs DISABLE TRIGGER helix_ai_capture;
@@ -41,6 +47,8 @@ ALTER TABLE public.k8_pt_1 DISABLE TRIGGER helix_ai_capture;
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';
 SELECT helix_ai.register_source('public', 'k8_pt', 'k8-model', 'rev1', 'pipeline-v1');
 ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
+ALTER EVENT TRIGGER helix_ai_guard_drop ENABLE;
 -- (Created with the schema-change guard off: it guards new partitions.)
 ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
 CREATE TABLE public.k8_pt_2 PARTITION OF public.k8_pt FOR VALUES FROM (10) TO (20);

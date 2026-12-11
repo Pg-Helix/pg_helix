@@ -20,6 +20,9 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 -- slowly you run it (the default lease is 30 seconds).
 SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+-- The worker reads the row it is to process (it has no access to the
+-- table itself).
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
 RESET ROLE;
 
 -- Meanwhile the row changes.
@@ -34,6 +37,7 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 -- The UPDATE queued a new job. Claim it, publish, and the row is ready.
 SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.4, 0.5, 0.6]') AS publish;
 RESET ROLE;
 SELECT id, body, ai_status, ai_value FROM public.docs_ai;
@@ -42,6 +46,7 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 UPDATE public.docs SET body = 'goodbye' WHERE id = 1;
 SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
 RESET ROLE;
 DELETE FROM public.docs WHERE id = 1;
 

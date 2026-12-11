@@ -34,6 +34,11 @@ GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
 GRANT CREATE ON SCHEMA public TO helix_owner;
 ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
 
+-- An application role calls helix_ai's functions and reads <table>_ai
+-- (which runs with the reader's privileges).
+GRANT USAGE ON SCHEMA helix_ai TO helix_app;
+GRANT SELECT ON helix_ai.derived_value, helix_ai.source, helix_ai.status TO helix_app;
+
 -- Tenant membership: members of helix_app may act for tenant 'demo' (grant
 -- helix_app to your application's login role). A superuser is a member of
 -- every role, so the examples need no further grant.

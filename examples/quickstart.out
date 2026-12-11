@@ -38,6 +38,12 @@ GRANT CREATE ON SCHEMA public TO helix_owner;
 GRANT
 ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
 ALTER DEFAULT PRIVILEGES
+-- An application role calls helix_ai's functions and reads <table>_ai
+-- (which runs with the reader's privileges).
+GRANT USAGE ON SCHEMA helix_ai TO helix_app;
+GRANT
+GRANT SELECT ON helix_ai.derived_value, helix_ai.source, helix_ai.status TO helix_app;
+GRANT
 -- Tenant membership: members of helix_app may act for tenant 'demo' (grant
 -- helix_app to your application's login role). A superuser is a member of
 -- every role, so the examples need no further grant.
@@ -72,6 +78,14 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+-- The worker reads the row it is to process (it has no access to the
+-- table itself).
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+           input            
+----------------------------
+ {"id": 1, "body": "hello"}
+(1 row)
+
 RESET ROLE;
 RESET
 -- Meanwhile the row changes.
@@ -98,6 +112,12 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+               input               
+-----------------------------------
+ {"id": 1, "body": "hello, world"}
+(1 row)
+
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.4, 0.5, 0.6]') AS publish;
  publish 
 ---------
@@ -118,6 +138,12 @@ UPDATE 1
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+            input             
+------------------------------
+ {"id": 1, "body": "goodbye"}
+(1 row)
+
 RESET ROLE;
 RESET
 DELETE FROM public.docs WHERE id = 1;
