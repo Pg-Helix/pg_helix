@@ -25,4 +25,5 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
 GRANT USAGE ON SCHEMA helix_ai TO helix_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_worker;
+GRANT EXECUTE ON FUNCTION helix_ai.fail_job(uuid, integer, text, integer) TO helix_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;

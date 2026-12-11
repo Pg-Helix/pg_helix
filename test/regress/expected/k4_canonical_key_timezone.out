@@ -39,7 +39,7 @@ SET ROLE helix_worker;
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"late"') AS publish_after_delete;
  publish_after_delete 
 ----------------------
- tombstoned
+ stale_source
 (1 row)
 
 RESET ROLE;

@@ -16,7 +16,9 @@ SELECT target_model, pipeline_version, attempts, lease_epoch FROM helix_ai.claim
 -- A second concurrent claim finds nothing claimable (lease not yet expired).
 SELECT helix_ai.claim_job('embed-v1:rev1') IS NULL AS nothing_else_claimable;
 
--- request_refresh also enqueues a job, reading the row's current digest itself.
+-- request_refresh reads the row's current digest itself. The row's open
+-- job was already claimed above, so the refresh replaces it with a fresh
+-- one (0.2.0: one open job per key).
 SELECT helix_ai.request_refresh(:k3_source_id, jsonb_build_object('id', '1')) IS NOT NULL AS refresh_enqueued;
 SELECT count(*) AS queued_after_refresh FROM helix_ai.job WHERE source_id = :k3_source_id AND completed_at IS NULL;
 

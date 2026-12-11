@@ -55,14 +55,12 @@ SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'unclaimed_job_id', 0);
 RESET ROLE;
 
--- Drain the still-unclaimed jobs above before the next case: the INSERT's
--- own capture trigger AND the explicit request_refresh call each
--- enqueued a separate job for id=4 (no dedup against outstanding jobs,
--- documented kernel behavior) -- both must be drained, or the older of
--- the two would be claimed by the claim_job('embed-v1:jobinput-rev')
--- call below instead of the new job it's meant to test.
+-- Drain the still-unclaimed job above before the next case, or it would be
+-- claimed by the claim_job('embed-v1:jobinput-rev') call below instead of
+-- the new job it's meant to test. request_refresh returned the INSERT's
+-- own open job (0.2.0), so there is exactly one.
 SELECT (helix_ai.claim_job('embed-v1:jobinput-rev')).job_id IS NOT NULL AS unclaimed_job_drained_1;
-SELECT (helix_ai.claim_job('embed-v1:jobinput-rev')).job_id IS NOT NULL AS unclaimed_job_drained_2;
+SELECT helix_ai.claim_job('embed-v1:jobinput-rev') IS NULL AS no_second_job;
 
 -- Handoff-review finding #4 (2026-10-22): a lease acquired before the
 -- source row was deleted and an identically-keyed replacement inserted

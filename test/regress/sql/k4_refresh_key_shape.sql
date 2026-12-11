@@ -7,10 +7,11 @@ SET helix.tenant = 'k4-tenant';
 SELECT helix_ai.register_source('public', 'k4_docs', 'k4-key-model', 'rev1', 'pipeline-v1') AS k4_key_source_id \gset
 INSERT INTO public.k4_docs VALUES (1, 'x');
 
--- A numeric key refreshes the same row under the trigger's key.
+-- A numeric key refreshes the same row under the trigger's key (and gets
+-- the INSERT's open job back, not a second one).
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": 1}') IS NOT NULL AS refreshed;
 SELECT source_key, status FROM helix_ai.derived_value WHERE source_id = :k4_key_source_id;
-SELECT DISTINCT source_key FROM helix_ai.job WHERE source_id = :k4_key_source_id;
+SELECT source_key, count(*) AS jobs FROM helix_ai.job WHERE source_id = :k4_key_source_id GROUP BY 1;
 
 -- Keys of the wrong shape are rejected.
 SELECT helix_ai.request_refresh(:k4_key_source_id, '[1]');
@@ -18,14 +19,13 @@ SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": 1, "extra": 2}');
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"ID": 1}');
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": "one"}');
 
--- After a DELETE, neither job (the INSERT's, the refresh's) can publish.
+-- A worker holding the row's job cannot publish after a DELETE.
+SET ROLE helix_worker;
+SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset
+RESET ROLE;
 DELETE FROM public.k4_docs;
 SET ROLE helix_worker;
-SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset first_
-SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset second_
-SELECT :'first_job_id' <> :'second_job_id' AS two_different_jobs;
-SELECT helix_ai.publish_result(:'first_job_id', :first_lease_epoch, :'first_source_digest', :'first_target_model', :'first_pipeline_version', '"late"') AS first_outcome,
-       helix_ai.publish_result(:'second_job_id', :second_lease_epoch, :'second_source_digest', :'second_target_model', :'second_pipeline_version', '"late"') AS second_outcome;
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"late"') AS outcome;
 RESET ROLE;
 SELECT source_key, status, value FROM helix_ai.derived_value WHERE source_id = :k4_key_source_id;
 

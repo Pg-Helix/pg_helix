@@ -60,3 +60,8 @@ EXCEPTION WHEN OTHERS THEN
 END $$;
 SELECT outcome AS register_old_parent FROM old_parent;
 RESET helix.tenant;
+
+-- The worker that held a lease across the upgrade: its job was closed as
+-- superseded, so it gets stale_source.
+SELECT helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"x"') AS leased_publish
+FROM public.up_lease;

@@ -50,4 +50,16 @@ cc_run_scenario \
     setup_refresh_race.sql session_refresh_update.sql session_refresh_call_rr.sql check_refresh_rr.sql \
     || fail=1
 
+cc_run_scenario \
+    "publish_result vs a concurrent write to the same row: no deadlock" \
+    "helix_cc_pw_$RUN_ID" \
+    setup_publish_vs_write.sql session_pw_writer.sql session_pw_worker.sql check_publish_vs_write.sql \
+    || fail=1
+
+cc_run_scenario \
+    "claim_job dead-lettering vs a concurrent write to the same row: no deadlock" \
+    "helix_cc_dw_$RUN_ID" \
+    setup_deadletter_vs_write.sql session_dw_writer.sql session_dw_claim.sql check_deadletter_vs_write.sql \
+    || fail=1
+
 exit $fail

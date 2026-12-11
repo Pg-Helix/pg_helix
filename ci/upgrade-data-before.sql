@@ -82,6 +82,20 @@ CREATE TABLE public.up_old_1 PARTITION OF public.up_old FOR VALUES FROM (0) TO (
 SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_old;
 INSERT INTO public.up_old VALUES (1, 'x');
 
+-- Duplicate open jobs (R5): 0.1.0 added one per write. Here also for a
+-- registration whose table was dropped, which the migration leaves as it is.
+UPDATE public.up_docs SET body = 'one v2' WHERE id = 1;
+UPDATE public.up_docs SET body = 'one v3' WHERE id = 1;
+CREATE TABLE public.up_gone (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_gone', 'up-gone-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_gone;
+INSERT INTO public.up_gone VALUES (1, 'a');
+UPDATE public.up_gone SET body = 'b';
+DROP TABLE public.up_gone CASCADE;
+
+-- A worker holds a lease across the upgrade.
+CREATE TABLE public.up_lease AS SELECT * FROM helix_ai.claim_job('up-day-model:rev1', 3600);
+SELECT count(*) AS leased FROM public.up_lease;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id

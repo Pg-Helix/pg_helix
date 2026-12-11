@@ -56,7 +56,7 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 
 ## API
 
-Functions in schema `helix_ai` in 0.1.0 (same signatures so far in 0.2.0; behaviour changes are in [CHANGELOG.md](CHANGELOG.md)), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
+Functions in schema `helix_ai` in 0.1.0, plus the ones marked 0.2.0 (unreleased); the 0.1.0 signatures are unchanged in 0.2.0, and behaviour changes are in [CHANGELOG.md](CHANGELOG.md). They are listed with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
 
 | Function | Returns | Who can call |
 |---|---|---|
@@ -64,7 +64,9 @@ Functions in schema `helix_ai` in 0.1.0 (same signatures so far in 0.2.0; behavi
 | `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
 | `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
 | `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
+| `fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)` | `boolean` | granted roles (`helix_worker`); 0.2.0 (unreleased) |
 | `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
+| `purge_jobs(p_older_than interval DEFAULT '7 days')` | `bigint` (jobs deleted) | owner only (no grant); 0.2.0 (unreleased) |
 | `version()` | `text` | PUBLIC |
 
 Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...), so they don't depend on the session's own settings, and `get_job_input` returns timestamps in UTC. `request_refresh` takes `p_source_key` as a JSON object with exactly the table's primary-key columns, for example `{"id": 1}`, read in the caller's own settings like a `WHERE` clause. 0.2.0 (unreleased); in 0.1.0 these depend on the session's settings and on the key's JSON form.
@@ -72,6 +74,8 @@ Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...)
 `request_refresh` waits for an uncommitted change to the same row and then stores the row as committed. In `REPEATABLE READ` or `SERIALIZABLE` it raises a serialization failure (SQLSTATE `40001`) instead; retry the transaction. 0.2.0 (unreleased); in 0.1.0 it could store the row's older digest.
 
 `publish_outcome` is one of `ok`, `stale_lease`, `stale_source`, `model_mismatch`, `pipeline_mismatch`, `tombstoned` or `dead_lettered`. `p_target_model` is `<model_id>:<model_revision>`.
+
+Jobs (0.2.0, unreleased): a row key has at most one open job. A change to the row closes its open job and queues a new one, unless the open job is for the same content, model and pipeline, which is kept. `request_refresh` returns the open job if no worker has claimed it yet, and otherwise replaces it with a fresh one. A worker whose job was closed because its row changed gets `stale_source` (from `publish_result` and `get_job_input`), or `tombstoned` if the row was deleted. A job `publish_result` refuses is closed, not claimed again; calling `publish_result` again for it gives the same outcome, and a row still waiting for a value gets a new job for its current content and the registration's current model and pipeline. `fail_job` records the worker's error, ends its lease, and makes the job claimable again after `p_retry_after_seconds` (0 to 86400); it returns false if the caller does not hold the lease. `claim_job` dead-letters a job once its attempts exceed `p_max_attempts` (clamped to 1 to 100); `p_lease_seconds` is clamped to 1 to 3600. `purge_jobs` deletes jobs closed (published, superseded, refused or dead-lettered) longer than `p_older_than` ago; schedule it yourself. In 0.1.0 every write queued another job, and superseded or refused jobs stayed open to be claimed again until dead-lettered.
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 

@@ -36,7 +36,8 @@ SELECT j.* FROM helix_ai.claim_job('embed-v1:genfence-rev') AS j \gset
 DELETE FROM public.k3_gen WHERE id = 3;
 INSERT INTO public.k3_gen VALUES (3, 'gamma');
 
--- Rejected: the frozen generation no longer matches (reactivation bumped it).
+-- Rejected: the DELETE closed this job (0.2.0: 'tombstoned'), and the
+-- reinsert bumped the generation, so it could not CAS-publish either.
 SELECT helix_ai.publish_result(:'stale_job_id', :stale_lease_epoch, :'stale_digest', :'stale_model', :'stale_pipeline', '"stale gamma embedding"');
 SELECT id, ai_value, ai_status FROM public.k3_gen_ai WHERE id = 3;
 

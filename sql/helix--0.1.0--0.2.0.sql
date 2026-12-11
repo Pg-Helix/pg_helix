@@ -7,6 +7,31 @@
 
 CREATE OR REPLACE FUNCTION helix_ai.version() RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE RETURN '0.2.0';
 
+-- Job lifecycle: why a job was closed, the last error a worker reported,
+-- and an index per model for claim_job. The one-open-job-per-key index is
+-- created at the end, once the migration below has left one per key.
+-- Registered tables are locked before helix_ai's own (the order the
+-- migration below uses), so a write in flight cannot deadlock with this.
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT c.oid::regclass AS rel FROM helix_ai.source s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name AND c.relkind IN ('r', 'p')
+        ORDER BY s.id
+    LOOP
+        EXECUTE format('LOCK TABLE %s IN SHARE MODE', r.rel);
+    END LOOP;
+END $$;
+ALTER TABLE helix_ai.job ADD COLUMN closed_reason text, ADD COLUMN last_error text;
+UPDATE helix_ai.job SET closed_reason = 'done' WHERE completed_at IS NOT NULL;
+UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'dead_lettered' WHERE dead_letter AND completed_at IS NULL;
+DROP INDEX helix_ai.job_claimable_idx;
+CREATE INDEX job_claimable_idx ON helix_ai.job (target_model, created_at)
+    WHERE completed_at IS NULL AND NOT dead_letter;
+
 -- pg_helix#17: internal helpers, missed by 0.1.0's REVOKEs.
 REVOKE ALL ON FUNCTION helix_ai._source_key_expr(name[], name) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._row_key_jsonb(name[], record) FROM PUBLIC;
@@ -305,18 +330,13 @@ BEGIN
 
         -- Enqueue only when something actually needs (re)processing: first
         -- time seen, the digest just changed, or the key just reactivated.
-        -- A row already 'pending' with the same digest/generation can still
-        -- pick up a second job here (no dedup against outstanding jobs) --
-        -- acceptable per RFC-0003's "duplicate delivery is harmless", which
-        -- publish_result's CAS makes true rather than this trying to
-        -- prevent duplicates from existing in the first place.
+        -- _enqueue keeps one open job per key (0.1.0 added one per write).
         IF NOT EXISTS (
             SELECT 1 FROM helix_ai.derived_value
             WHERE source_id = v_source.id AND source_key = v_new_key
               AND status = 'ready' AND source_digest = v_digest AND generation = v_generation
         ) THEN
-            INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
-            VALUES (v_source.tenant, v_source.id, v_new_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version);
+            PERFORM helix_ai._enqueue(v_source, v_new_key, v_digest, v_generation, false);
         END IF;
     END LOOP;
 
@@ -523,7 +543,6 @@ DECLARE
     v_key        jsonb;
     v_digest     text;
     v_generation bigint;
-    v_job_id     uuid;
     v_col        name;
     v_conds      text[] := '{}';
     v_lookup     text;
@@ -619,11 +638,9 @@ BEGIN
     WHERE source_id = v_source.id AND source_key = v_key
     RETURNING generation INTO v_generation;
 
-    INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
-    VALUES (v_source.tenant, v_source.id, v_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version)
-    RETURNING job_id INTO v_job_id;
-
-    RETURN v_job_id;
+    -- A job not yet claimed for this exact row is returned rather than
+    -- duplicated; one a worker already tried is replaced by a fresh one.
+    RETURN helix_ai._enqueue(v_source, v_key, v_digest, v_generation, true);
 END;
 $$;
 
@@ -649,6 +666,10 @@ BEGIN
     -- message that echoed it could never match a fixed expected-output
     -- fixture across runs.
     SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
+    IF p_lease_epoch IS NOT NULL AND p_lease_epoch > 0 AND v_job.lease_epoch = p_lease_epoch
+       AND v_job.closed_reason IN ('superseded', 'tombstoned') THEN
+        RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
+    END IF;
     IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
        OR v_job.job_id IS NULL OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
        OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch THEN
@@ -697,6 +718,269 @@ BEGIN
     RETURN v_input;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION helix_ai._tombstone_key(p_source_id bigint, p_tenant text, p_key jsonb)
+RETURNS void
+LANGUAGE sql
+SET search_path = pg_catalog, helix_ai
+AS $$
+    INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, value, source_digest, generated_at)
+    VALUES (p_source_id, p_tenant, p_key, 'deleted', NULL, NULL, now())
+    ON CONFLICT (source_id, source_key) DO UPDATE
+        SET status = 'deleted', value = NULL, source_digest = NULL, generated_at = now();
+    -- Its open job can never publish; close it so it is not claimed again.
+    UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'tombstoned'
+    WHERE source_id = p_source_id AND source_key = p_key AND completed_at IS NULL AND NOT dead_letter;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai.claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)
+RETURNS helix_ai.job
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_job_id uuid;
+    v_job    helix_ai.job%ROWTYPE;
+BEGIN
+    -- A lease of 0 or a huge one, or a retry budget of 0, is a caller bug
+    -- that would make jobs unclaimable or stuck: clamp to sane bounds.
+    p_lease_seconds := least(greatest(coalesce(p_lease_seconds, 30), 1), 3600);
+    p_max_attempts := least(greatest(coalesce(p_max_attempts, 5), 1), 100);
+
+    SELECT job_id INTO v_job_id
+    FROM helix_ai.job
+    WHERE completed_at IS NULL
+      AND NOT dead_letter
+      AND target_model = p_target_model
+      AND (deadline IS NULL OR deadline < now())
+    ORDER BY created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1;
+
+    IF v_job_id IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    UPDATE helix_ai.job SET attempts = attempts + 1 WHERE job_id = v_job_id
+    RETURNING * INTO v_job;
+
+    IF v_job.attempts > p_max_attempts THEN
+        UPDATE helix_ai.job SET dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
+        WHERE job_id = v_job_id;
+        -- helix_ai.derived_value is tenant-RLS'd and a worker session
+        -- normally has no helix.tenant: take it from the job, as
+        -- publish_result does, or this UPDATE silently matches no row.
+        PERFORM set_config('helix.tenant', v_job.tenant, true);
+        -- Writers lock this row before the job (which this call already
+        -- holds): SKIP LOCKED, not wait, or the two could deadlock. A
+        -- writer holding it is changing the row and queues a new job.
+        UPDATE helix_ai.derived_value
+        SET status = 'failed'
+        WHERE (source_id, source_key) IN (
+            SELECT source_id, source_key FROM helix_ai.derived_value
+            WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+              AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+              AND status = 'pending'
+            FOR UPDATE SKIP LOCKED);
+        RETURN NULL;
+    END IF;
+
+    UPDATE helix_ai.job
+    SET lease_epoch = lease_epoch + 1, deadline = now() + make_interval(secs => p_lease_seconds)
+    WHERE job_id = v_job_id
+    RETURNING * INTO v_job;
+
+    RETURN v_job;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION helix_ai.publish_result(
+    p_job_id            uuid,
+    p_lease_epoch        integer,
+    p_expected_digest    text,
+    p_expected_model     text,
+    p_expected_pipeline  text,
+    p_value              jsonb
+) RETURNS helix_ai.publish_outcome
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_job       helix_ai.job%ROWTYPE;
+    v_source    helix_ai.source%ROWTYPE;
+    v_dv_status helix_ai.pseudo_column_status;
+    v_dv_digest text;
+    v_dv_generation bigint;
+    v_outcome   helix_ai.publish_outcome;
+BEGIN
+    -- First read without a lock, to find the key and check the lease.
+    SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
+    IF v_job.job_id IS NULL THEN
+        RETURN 'stale_lease';
+    END IF;
+
+    IF v_job.source_digest IS DISTINCT FROM p_expected_digest
+       OR v_job.target_model IS DISTINCT FROM p_expected_model
+       OR v_job.pipeline_version IS DISTINCT FROM p_expected_pipeline THEN
+        RAISE EXCEPTION 'helix: expected_* parameters do not match the job identified by p_job_id; publish_result must be called with exactly what claim_job returned for this job';
+    END IF;
+
+    -- A dead-lettered job is refused first, even at its own epoch, since
+    -- dead-lettering does not itself bump the epoch.
+    IF v_job.dead_letter THEN
+        RETURN 'dead_lettered';
+    END IF;
+    -- lease_epoch = 0 is the never-claimed default (claim_job always
+    -- increments it to >= 1 before returning a job), not an acquired
+    -- lease -- rejecting it here closes the same class of gap the
+    -- handoff review's finding #3 reproduced against get_job_input:
+    -- a caller presenting epoch 0 has not claimed anything, regardless
+    -- of whether it happens to equal the job's own still-unclaimed epoch.
+    IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
+       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch THEN
+        RETURN 'stale_lease';
+    END IF;
+
+    -- Set tenant context from the job's own recorded tenant BEFORE any read
+    -- of helix_ai.source or helix_ai.derived_value, which are tenant-RLS'd
+    -- (ADR-0006 decision 1): under FORCE RLS they return no row otherwise.
+    PERFORM set_config('helix.tenant', v_job.tenant, true);
+
+    -- Lock the key's derived_value row, then the job: the order writers
+    -- (capture, tombstone, request_refresh) take them in, so a publish and
+    -- a concurrent write to the row cannot deadlock. The job lock makes
+    -- two publishes of the SAME job (a crashed-and-retried worker racing
+    -- its own earlier attempt) serialize; re-check the job under it.
+    SELECT status, source_digest, generation INTO v_dv_status, v_dv_digest, v_dv_generation
+    FROM helix_ai.derived_value
+    WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+    FOR UPDATE;
+    SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id FOR UPDATE;
+    IF v_job.job_id IS NULL THEN
+        RETURN 'stale_lease';
+    END IF;
+
+    -- The same checks again, under the lock.
+    IF v_job.dead_letter THEN
+        RETURN 'dead_lettered';
+    END IF;
+    IF v_job.lease_epoch <> p_lease_epoch THEN
+        RETURN 'stale_lease';
+    END IF;
+    -- A job closed under a valid lease says why (0.2.0): its row changed
+    -- or was deleted, or publish_result already refused it. A job already
+    -- published ('done') gets stale_lease, as in 0.1.0.
+    IF v_job.completed_at IS NOT NULL THEN
+        RETURN CASE
+            WHEN v_job.closed_reason = 'superseded' THEN 'stale_source'
+            WHEN v_job.closed_reason IN ('tombstoned', 'stale_source', 'model_mismatch', 'pipeline_mismatch')
+                THEN v_job.closed_reason
+            ELSE 'stale_lease' END::helix_ai.publish_outcome;
+    END IF;
+
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
+    IF (v_source.model_id || ':' || v_source.model_revision) IS DISTINCT FROM p_expected_model THEN
+        v_outcome := 'model_mismatch';
+    ELSIF v_source.pipeline_version IS DISTINCT FROM p_expected_pipeline THEN
+        v_outcome := 'pipeline_mismatch';
+    ELSIF v_dv_status = 'deleted' THEN
+        v_outcome := 'tombstoned';
+    ELSIF v_dv_status IS NULL OR v_dv_digest IS DISTINCT FROM p_expected_digest OR v_dv_generation <> v_job.source_generation THEN
+        v_outcome := 'stale_source';
+    END IF;
+
+    IF v_outcome IS NOT NULL THEN
+        -- A refused job would be refused again: close it (0.1.0 left it
+        -- open, to be claimed again until it was dead-lettered). A row
+        -- still waiting for a value gets a job for its current content
+        -- (and, after a model change, the current model).
+        UPDATE helix_ai.job SET completed_at = now(), closed_reason = v_outcome::text WHERE job_id = p_job_id;
+        IF v_dv_status IN ('pending', 'stale') AND v_source.id IS NOT NULL THEN
+            PERFORM helix_ai._enqueue(v_source, v_job.source_key, v_dv_digest, v_dv_generation, false);
+        END IF;
+        RETURN v_outcome;
+    END IF;
+
+    -- The sidecar row is locked and matches this job: store the value.
+    UPDATE helix_ai.derived_value
+    SET value = p_value, status = 'ready', generated_at = now()
+    WHERE source_id = v_job.source_id AND source_key = v_job.source_key;
+    UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'done' WHERE job_id = p_job_id;
+
+    RETURN 'ok';
+END;
+$$;
+
+CREATE FUNCTION helix_ai._enqueue(p_source helix_ai.source, p_key jsonb, p_digest text, p_generation bigint, p_fresh boolean)
+RETURNS uuid
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_job_id uuid;
+BEGIN
+    -- Reuse the open job only if it is for this exact content, model and
+    -- pipeline; with p_fresh (request_refresh: try again now), only if no
+    -- worker has claimed it yet.
+    SELECT job_id INTO v_job_id FROM helix_ai.job
+    WHERE source_id = p_source.id AND source_key = p_key AND completed_at IS NULL AND NOT dead_letter
+      AND source_digest = p_digest AND source_generation = p_generation
+      AND target_model = p_source.model_id || ':' || p_source.model_revision
+      AND pipeline_version = p_source.pipeline_version
+      AND (NOT p_fresh OR attempts = 0);
+    IF v_job_id IS NOT NULL THEN
+        RETURN v_job_id;
+    END IF;
+
+    UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'superseded'
+    WHERE source_id = p_source.id AND source_key = p_key AND completed_at IS NULL AND NOT dead_letter;
+
+    INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
+    VALUES (p_source.tenant, p_source.id, p_key, p_digest, p_generation, p_source.model_id || ':' || p_source.model_revision, p_source.pipeline_version)
+    RETURNING job_id INTO v_job_id;
+    RETURN v_job_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._enqueue(helix_ai.source, jsonb, text, bigint, boolean) FROM PUBLIC;
+
+CREATE FUNCTION helix_ai.fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+BEGIN
+    UPDATE helix_ai.job
+    SET last_error = left(p_error, 10000),
+        -- Ends the failing worker's lease: its epoch no longer publishes.
+        lease_epoch = lease_epoch + 1,
+        deadline = now() + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
+    WHERE job_id = p_job_id AND completed_at IS NULL AND NOT dead_letter
+      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch;
+    RETURN FOUND;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.fail_job(uuid, integer, text, integer) FROM PUBLIC;
+
+CREATE FUNCTION helix_ai.purge_jobs(p_older_than interval DEFAULT '7 days')
+RETURNS bigint
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+    WITH gone AS (
+        DELETE FROM helix_ai.job
+        WHERE completed_at < now() - p_older_than
+        RETURNING 1
+    )
+    SELECT count(*) FROM gone;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.purge_jobs(interval) FROM PUBLIC;
 
 -- Data: re-encode every stored key and digest canonically. 0.1.0 built
 -- them in whatever session settings the writer happened to have, and
@@ -866,7 +1150,7 @@ BEGIN
         -- 0.2.0 also guards TRUNCATE on each partition.
         PERFORM helix_ai._ensure_capture_trigger(s.schema_name, s.table_name);
 
-        UPDATE helix_ai.job SET completed_at = now()
+        UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'superseded'
         WHERE source_id = s.id AND completed_at IS NULL AND NOT dead_letter;
 
         INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
@@ -915,3 +1199,22 @@ $$;
 
 SELECT helix_ai._upgrade_0_2_0();
 DROP FUNCTION helix_ai._upgrade_0_2_0();
+
+-- Sources the migration left as they were can still hold several open jobs
+-- for one key (0.1.0 added one per write): keep the one for the row's
+-- stored content, else the newest (jobs from one transaction share a
+-- created_at).
+UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'superseded'
+WHERE job_id IN (
+    SELECT job_id FROM (
+        SELECT j.job_id, row_number() OVER (
+                   PARTITION BY j.source_id, j.source_key
+                   ORDER BY (dv.source_digest = j.source_digest AND dv.generation = j.source_generation) DESC NULLS LAST,
+                            j.created_at DESC, j.job_id DESC) AS rn
+        FROM helix_ai.job j
+        LEFT JOIN helix_ai.derived_value dv ON dv.source_id = j.source_id AND dv.source_key = j.source_key
+        WHERE j.completed_at IS NULL AND NOT j.dead_letter
+    ) ranked
+    WHERE rn > 1);
+CREATE UNIQUE INDEX job_one_open_per_key ON helix_ai.job (source_id, source_key)
+    WHERE completed_at IS NULL AND NOT dead_letter;
