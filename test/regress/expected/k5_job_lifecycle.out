@@ -23,7 +23,7 @@ SELECT closed_reason, count(*) FROM helix_ai.job WHERE source_id = :k5_source_id
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'old_job_id', :old_lease_epoch);
 ERROR:  helix: stale_source: this job's source row has changed since it was issued
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 19 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 23 at RAISE
 SELECT helix_ai.publish_result(:'old_job_id', :old_lease_epoch, :'old_source_digest', :'old_target_model', :'old_pipeline_version', '"old"') AS old_publish;
  old_publish  
 --------------

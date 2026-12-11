@@ -38,3 +38,6 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
 -- helix_app to your application's login role). A superuser is a member of
 -- every role, so the examples need no further grant.
 INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('demo', 'helix_app');
+
+-- Worker grants: helix_worker may work tenant 'demo''s jobs for any model.
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_worker', 'demo', NULL);

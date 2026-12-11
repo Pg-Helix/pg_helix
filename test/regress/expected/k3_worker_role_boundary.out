@@ -12,6 +12,8 @@ GRANT USAGE ON SCHEMA helix_ai TO helix_test_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_test_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) TO helix_test_worker;
 GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_test_worker;
+-- 0.2.0: a worker role works only the jobs it is granted.
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_test_worker', NULL, NULL);
 SET ROLE helix_test_worker;
 -- The worker CAN do its actual job end to end, including fetching its
 -- bounded authorized input (ADR-0006 decision 7) without any direct grant
@@ -49,4 +51,5 @@ REVOKE ALL ON FUNCTION helix_ai.claim_job(text, integer, integer) FROM helix_tes
 REVOKE ALL ON FUNCTION helix_ai.publish_result(uuid, integer, text, text, text, jsonb) FROM helix_test_worker;
 REVOKE ALL ON FUNCTION helix_ai.get_job_input(uuid, integer) FROM helix_test_worker;
 REVOKE USAGE ON SCHEMA helix_ai FROM helix_test_worker;
+DELETE FROM helix_ai.worker_grant WHERE member = 'helix_test_worker'::regrole;
 DROP ROLE helix_test_worker;

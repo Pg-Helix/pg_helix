@@ -69,3 +69,6 @@ FROM public.up_lease;
 -- 0.1.0 had no tenant membership: each tenant with registrations got a
 -- NULL member (every role), so the writes above still worked.
 SELECT tenant, member FROM helix_ai.tenant_member ORDER BY 1, 2;
+-- Nor were workers scoped: one grant for every role, tenant and model, so
+-- the claims above still worked.
+SELECT member, tenant, target_model FROM helix_ai.worker_grant;

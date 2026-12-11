@@ -187,6 +187,8 @@ ORDER BY 1, 2;
 WARNING:  helix upgrade: source 9 (public.up_gone) left as it is: the table no longer exists
 WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
 WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
+WARNING:  helix upgrade: every role that can execute claim_job may still work every job, as in 0.1.0
+HINT:  Grant your worker roles the tenants and models they serve (INSERT INTO helix_ai.worker_grant), then DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND tenant IS NULL AND target_model IS NULL.
 WARNING:  helix upgrade: every role may still act for tenant(s) 'up', as in 0.1.0
 HINT:  Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.
 \set ON_ERROR_STOP 1
@@ -360,5 +362,13 @@ SELECT tenant, member FROM helix_ai.tenant_member ORDER BY 1, 2;
  tenant | member 
 --------+--------
  up     | 
+(1 row)
+
+-- Nor were workers scoped: one grant for every role, tenant and model, so
+-- the claims above still worked.
+SELECT member, tenant, target_model FROM helix_ai.worker_grant;
+ member | tenant | target_model 
+--------+--------+--------------
+        |        | 
 (1 row)
 

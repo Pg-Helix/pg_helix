@@ -7,7 +7,7 @@ REGRESS      = setup register_basic register_composite_key register_rejects_keyl
                k3_request_refresh_authorization \
                k3_model_revision_identity capture_requires_tenant \
                k4_canonical_key_timezone k4_refresh_key_shape k4_digest_settings internal_helpers_revoked \
-               k4_partitioned k5_job_lifecycle k6_tenant_membership teardown
+               k4_partitioned k5_job_lifecycle k6_tenant_membership k7_scoped_workers teardown
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
