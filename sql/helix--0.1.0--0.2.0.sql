@@ -417,6 +417,9 @@ DECLARE
     v_job_id     uuid;
     v_col        name;
     v_conds      text[] := '{}';
+    v_lookup     text;
+    v_lookup_key jsonb;
+    v_status     helix_ai.pseudo_column_status;
 BEGIN
     SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
     IF v_source.id IS NULL THEN
@@ -445,10 +448,10 @@ BEGIN
         v_conds := v_conds || format('%I = %L', v_col, p_source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
-        v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
-    INTO v_digest, v_key
-    USING v_source.key_columns;
+    v_lookup := format('SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
+        v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '));
+
+    EXECUTE v_lookup INTO v_digest, v_key USING v_source.key_columns;
 
     IF v_digest IS NULL THEN
         -- No row: say whether the key is a deleted one, if it parses.
@@ -466,20 +469,46 @@ BEGIN
         RAISE EXCEPTION 'helix: no row matching % in %.%', p_source_key, v_source.schema_name, v_source.table_name;
     END IF;
 
-    -- Never revive a tombstone here: a DELETE can commit between the row
-    -- read above and this upsert, and only the capture trigger's INSERT
-    -- path may reactivate a key (with a new generation). The generation
-    -- this key is already at is what the new job freezes.
-    INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
-    VALUES (v_source.id, v_source.tenant, v_key, 'pending', v_digest)
-    ON CONFLICT (source_id, source_key) DO UPDATE
-        SET status = 'pending', source_digest = v_digest
-        WHERE helix_ai.derived_value.status <> 'deleted'
-    RETURNING generation INTO v_generation;
+    -- Lock the sidecar row BEFORE reading the digest we store. The read
+    -- above ran in an older snapshot: a writer whose UPDATE was still
+    -- uncommitted then holds this row's lock (its capture trigger upserted
+    -- it), and 0.1.0 stored our older digest over its newer one once it
+    -- committed. Now, either the writer committed before we got the lock
+    -- (the re-read below is a new statement, so it sees the writer's row),
+    -- or it commits after us (its trigger waits on our lock, then stores its
+    -- newer digest). In REPEATABLE READ or SERIALIZABLE the FOR UPDATE
+    -- raises a serialization failure instead of reading past a newer row.
+    INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status)
+    VALUES (v_source.id, v_source.tenant, v_key, 'pending')
+    ON CONFLICT (source_id, source_key) DO NOTHING;
 
-    IF v_generation IS NULL THEN
+    SELECT status INTO v_status FROM helix_ai.derived_value
+    WHERE source_id = v_source.id AND source_key = v_key
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        -- The registration was removed concurrently (its sidecar rows cascade).
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+
+    -- Never revive a tombstone here: only the capture trigger's INSERT path
+    -- may reactivate a key (with a new generation). Checked under the lock,
+    -- so a DELETE that committed before we got it is always seen.
+    IF v_status = 'deleted' THEN
         RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
     END IF;
+
+    v_lookup_key := v_key;
+    EXECUTE v_lookup INTO v_digest, v_key USING v_source.key_columns;
+    IF v_key IS DISTINCT FROM v_lookup_key THEN
+        -- Only reachable if the row changed under us without its key being
+        -- tombstoned first; refuse rather than store a digest for another key.
+        RAISE EXCEPTION 'helix: row % in %.% changed concurrently; retry the refresh', p_source_key, v_source.schema_name, v_source.table_name;
+    END IF;
+
+    -- The generation this key is already at is what the new job freezes.
+    UPDATE helix_ai.derived_value SET status = 'pending', source_digest = v_digest
+    WHERE source_id = v_source.id AND source_key = v_key
+    RETURNING generation INTO v_generation;
 
     INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
     VALUES (v_source.tenant, v_source.id, v_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version)

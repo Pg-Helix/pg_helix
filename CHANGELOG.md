@@ -17,6 +17,7 @@
 - A `timestamptz` (or other settings-dependent) primary key written in one time zone and deleted from another left the row's value `ready` with a second, tombstoned key, and a late result for the deleted row was accepted. Keys are now the same in every session.
 - `request_refresh` with a key in a different JSON form (`{"id": 1}`) created a second identity for the row, which a `DELETE` did not tombstone, so a late result for the deleted row was accepted.
 - A worker whose session settings (for example `TimeZone`) differed from the writer's always got `stale_source` from `get_job_input`, and a no-op `UPDATE` from such a session re-queued the row.
+- `request_refresh` called while another transaction's `UPDATE` of the same row was uncommitted stored the row's older digest over the newer one once that `UPDATE` committed, so a result for the old content could be published as `ready`. It now locks the row's sidecar entry before reading the row it stores the digest of. In `REPEATABLE READ` or `SERIALIZABLE` it raises a serialization failure instead; retry the transaction.
 - `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
 - CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
 
