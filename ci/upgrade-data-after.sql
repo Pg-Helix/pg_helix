@@ -5,11 +5,11 @@
 SELECT helix_ai.version();
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
 WHERE j.completed_at IS NULL AND NOT j.dead_letter
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
 
 -- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';

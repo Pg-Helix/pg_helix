@@ -38,11 +38,22 @@ DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
 UPDATE public.up_events SET body = 'c2' WHERE ts = '2026-01-03 00:00:00+00';
 RESET TimeZone;
 
+-- date keys written under another DateStyle: '01/02/2026' (1 February,
+-- DMY) cannot be told apart from 2 January, so the upgrade must not guess.
+CREATE TABLE public.up_days (d date PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_days', 'up-day-model', 'rev1', 'pipeline-v1') AS days_id \gset
+SET DateStyle = 'SQL, DMY';
+INSERT INTO public.up_days VALUES ('2026-02-01', 'feb');
+INSERT INTO public.up_days VALUES ('2026-01-02', 'jan');
+SELECT j.* FROM helix_ai.claim_job('up-day-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"feb"') AS publish_feb;
+RESET DateStyle;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
 WHERE j.completed_at IS NULL AND NOT j.dead_letter
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;

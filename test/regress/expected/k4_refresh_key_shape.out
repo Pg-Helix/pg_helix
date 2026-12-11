@@ -30,23 +30,23 @@ SELECT helix_ai.request_refresh(:k4_key_source_id, '[1]');
 ERROR:  helix: source key [1] must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 4 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 33 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 34 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": 1, "extra": 2}');
 ERROR:  helix: source key {"id": 1, "extra": 2} must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 33 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 34 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"ID": 1}');
 ERROR:  helix: source key {"ID": 1} must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 33 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 34 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": "one"}');
 ERROR:  invalid input syntax for type integer: "one"
 LINE 1: ...w_key_jsonb($1, t) FROM public.k4_docs AS t WHERE id = 'one'
                                                                   ^
 QUERY:  SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM public.k4_docs AS t WHERE id = 'one'
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 38 at EXECUTE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 39 at EXECUTE
 -- After a DELETE, neither job (the INSERT's, the refresh's) can publish.
 DELETE FROM public.k4_docs;
 SET ROLE helix_worker;
@@ -96,7 +96,7 @@ SELECT helix_ai.register_source('public', 'k4_codes', 'k4-key-model', 'rev1', 'p
 INSERT INTO public.k4_codes VALUES ('abc');
 SELECT helix_ai.request_refresh(:k4_codes_source_id, '{"code": "abcdef"}');
 ERROR:  helix: no row matching {"code": "abcdef"} in public.k4_codes
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 56 at RAISE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 57 at RAISE
 -- A domain-typed key: lookups use the base type, so the domain's CHECK
 -- (which could call any function) never runs inside helix's functions.
 CREATE DOMAIN public.k4_positive AS int CHECK (VALUE > 0);
@@ -105,13 +105,22 @@ SELECT helix_ai.register_source('public', 'k4_dom', 'k4-key-model', 'rev1', 'pip
 INSERT INTO public.k4_dom VALUES (1);
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": -1}');
 ERROR:  helix: no row matching {"id": -1} in public.k4_dom
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 56 at RAISE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 57 at RAISE
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": 1}') IS NOT NULL AS refreshed;
  refreshed 
 -----------
  t
 (1 row)
 
+-- An array of a domain would run the domain's CHECK whenever a key is
+-- parsed, so such a key is rejected at registration.
+CREATE TABLE public.k4_tags (tags public.k4_positive[] PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'k4_tags', 'k4-key-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: the key of public.k4_tags ({tags}) has an unsupported type: a key column must be a base or enum type, or an array of one (a domain counts as its base type)
+CONTEXT:  PL/pgSQL function helix_ai._key_types(oid,name[]) line 29 at RAISE
+SQL statement "SELECT helix_ai._key_types(v_relid, v_key_columns)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 42 at PERFORM
+DROP TABLE public.k4_tags;
 RESET helix.tenant;
 DROP TABLE public.k4_docs CASCADE;
 NOTICE:  drop cascades to view k4_docs_ai

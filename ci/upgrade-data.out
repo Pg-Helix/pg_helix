@@ -51,35 +51,53 @@ INSERT INTO public.up_events VALUES ('2026-01-02 00:00:00+00', 'b');
 DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
 UPDATE public.up_events SET body = 'c2' WHERE ts = '2026-01-03 00:00:00+00';
 RESET TimeZone;
+-- date keys written under another DateStyle: '01/02/2026' (1 February,
+-- DMY) cannot be told apart from 2 January, so the upgrade must not guess.
+CREATE TABLE public.up_days (d date PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_days', 'up-day-model', 'rev1', 'pipeline-v1') AS days_id \gset
+SET DateStyle = 'SQL, DMY';
+INSERT INTO public.up_days VALUES ('2026-02-01', 'feb');
+INSERT INTO public.up_days VALUES ('2026-01-02', 'jan');
+SELECT j.* FROM helix_ai.claim_job('up-day-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"feb"') AS publish_feb;
+ publish_feb 
+-------------
+ ok
+(1 row)
+
+RESET DateStyle;
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
  table_name |            source_key            | status  | value 
 ------------+----------------------------------+---------+-------
- up_docs    | {"id": "2"}                      | pending | 
+ up_days    | {"d": "01/02/2026"}              | ready   | "feb"
+ up_days    | {"d": "02/01/2026"}              | pending | 
  up_docs    | {"id": "1"}                      | ready   | "v1"
- up_docs    | {"id": 2}                        | pending | 
+ up_docs    | {"id": "2"}                      | pending | 
  up_docs    | {"id": "3"}                      | deleted | 
+ up_docs    | {"id": 2}                        | pending | 
  up_events  | {"ts": "2026-01-01 00:00:00+00"} | ready   | "a"
- up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
- up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
  up_events  | {"ts": "2026-01-01 05:00:00+05"} | deleted | 
+ up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
+ up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
  up_events  | {"ts": "2026-01-03 05:00:00+05"} | pending | 
-(9 rows)
+(11 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
 WHERE j.completed_at IS NULL AND NOT j.dead_letter
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
  table_name |            source_key            
 ------------+----------------------------------
+ up_days    | {"d": "02/01/2026"}
  up_docs    | {"id": "2"}
  up_docs    | {"id": "3"}
  up_docs    | {"id": 2}
  up_events  | {"ts": "2026-01-02 05:00:00+05"}
  up_events  | {"ts": "2026-01-03 05:00:00+05"}
-(5 rows)
+(6 rows)
 
 \set ON_ERROR_STOP 1
 SELECT helix_ai.version();
@@ -90,27 +108,31 @@ SELECT helix_ai.version();
 
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
  table_name |            source_key            | status  | value 
 ------------+----------------------------------+---------+-------
+ up_days    | {"d": "2026-01-02"}              | pending | 
+ up_days    | {"d": "2026-02-01"}              | pending | 
  up_docs    | {"id": "1"}                      | ready   | "v1"
  up_docs    | {"id": "2"}                      | pending | 
  up_docs    | {"id": "3"}                      | deleted | 
  up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
  up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | stale   | "c"
-(6 rows)
+(8 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
 WHERE j.completed_at IS NULL AND NOT j.dead_letter
-ORDER BY 1, 2::text;
+ORDER BY 1, 2;
  table_name |            source_key            
 ------------+----------------------------------
+ up_days    | {"d": "2026-01-02"}
+ up_days    | {"d": "2026-02-01"}
  up_docs    | {"id": "2"}
  up_events  | {"ts": "2026-01-02 00:00:00+00"}
  up_events  | {"ts": "2026-01-03 00:00:00+00"}
-(3 rows)
+(5 rows)
 
 -- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';

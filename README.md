@@ -55,7 +55,7 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 
 ## API
 
-Functions in schema `helix_ai` in 0.1.0 (unchanged so far in 0.2.0), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
+Functions in schema `helix_ai` in 0.1.0 (same signatures so far in 0.2.0; behaviour changes are in [CHANGELOG.md](CHANGELOG.md)), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
 
 | Function | Returns | Who can call |
 |---|---|---|
@@ -72,7 +72,7 @@ Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...)
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 
-Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments. 0.2.0 (unreleased) revokes this.
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`, and in 0.2.0 also `_canon_text`, `_canon_key`, `_caller`, `_check_key`, `_key_types` and `_row_digest`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments. 0.2.0 (unreleased) revokes this; its only PUBLIC-executable internal function is `_canon_text`, which every `<table>_ai` view calls and which reads only its argument.
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 

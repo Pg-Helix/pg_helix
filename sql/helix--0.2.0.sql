@@ -184,11 +184,13 @@ REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
 -- _key_types: for each key column, the type to parse a key value as when
 -- it must be parsed explicitly. A domain is replaced by its base type, so
 -- the domain's CHECK constraints (which can call any function) never run
--- inside helix's own functions; no typmod is applied, so a too-long value
--- fails to match instead of being silently truncated. character is
--- spelled bpchar, because a bare `character` means character(1).
--- Raises if a key column no longer exists (renamed or dropped after
--- registration).
+-- inside helix's own functions; for the same reason a key type must then
+-- be a base or enum type, or an array of one (no array of a domain, no
+-- composite or range type). No typmod is applied, so a too-long value fails
+-- to match instead of being silently cut short: character and bit are
+-- spelled bpchar and varbit, because a bare `character` or `bit` means
+-- length 1. Raises if a key column no longer exists (renamed or dropped
+-- after registration) or has an unsupported type.
 CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
 RETURNS text[]
 LANGUAGE plpgsql
@@ -196,7 +198,8 @@ STABLE
 SET search_path = pg_catalog
 AS $$
 DECLARE
-    v_types text[];
+    v_types     text[];
+    v_supported boolean;
 BEGIN
     WITH RECURSIVE base(col, ord, typ) AS (
         SELECT k.col, k.ord, a.atttypid
@@ -207,13 +210,22 @@ BEGIN
         FROM base b JOIN pg_type t ON t.oid = b.typ
         WHERE t.typtype = 'd'
     )
-    SELECT array_agg(CASE WHEN b.typ = 'bpchar'::regtype THEN 'pg_catalog.bpchar' ELSE b.typ::regtype::text END ORDER BY b.ord)
-    INTO v_types
-    FROM base b JOIN pg_type t ON t.oid = b.typ
+    SELECT array_agg(CASE b.typ WHEN 'bpchar'::regtype THEN 'pg_catalog.bpchar'
+                                WHEN 'bit'::regtype THEN 'pg_catalog.varbit'
+                                ELSE b.typ::regtype::text END ORDER BY b.ord),
+           bool_and(t.typtype IN ('b', 'e') AND (t.typelem = 0 OR e.typtype IN ('b', 'e')))
+    INTO v_types, v_supported
+    FROM base b
+    JOIN pg_type t ON t.oid = b.typ
+    LEFT JOIN pg_type e ON e.oid = t.typelem
     WHERE t.typtype <> 'd';
 
     IF coalesce(array_length(v_types, 1), 0) <> array_length(p_key_columns, 1) THEN
         RAISE EXCEPTION 'helix: a key column of % (%) no longer exists', p_relid::regclass, p_key_columns;
+    END IF;
+    IF NOT v_supported THEN
+        RAISE EXCEPTION 'helix: the key of % (%) has an unsupported type: a key column must be a base or enum type, or an array of one (a domain counts as its base type)',
+            p_relid::regclass, p_key_columns;
     END IF;
     RETURN v_types;
 END;
@@ -379,6 +391,7 @@ BEGIN
     IF v_key_columns IS NULL OR array_length(v_key_columns, 1) = 0 THEN
         RAISE EXCEPTION 'helix: table %.% has no primary key; register_source requires a stable row key', p_schema, p_table;
     END IF;
+    PERFORM helix_ai._key_types(v_relid, v_key_columns);
 
     -- Idempotent under a concurrent duplicate call for the exact same
     -- binding: ON CONFLICT DO NOTHING + a fallback SELECT, rather than
@@ -507,17 +520,17 @@ $$;
 REVOKE ALL ON FUNCTION helix_ai._row_key_jsonb(name[], record) FROM PUBLIC;
 
 -- _canon_key turns a caller-supplied key into canonical form without the
--- row: each value is parsed as its column's (base) type and printed back
--- under the canonical settings. Only used to name a key whose row was not
--- found (request_refresh's error path): a found row's key is always built
--- from the row itself, since values that compare equal can print
--- differently (numeric 1 and 1.0, citext 'ABC' and 'abc').
+-- row: each value is parsed as its column's (base) type in the caller's
+-- own settings, like the lookup it stands in for, and printed back through
+-- _canon_text. Only used to name a key whose row was not found
+-- (request_refresh's error path): a found row's key is always built from
+-- the row itself, since values that compare equal can print differently
+-- (numeric 1 and 1.0, citext 'ABC' and 'abc').
 CREATE FUNCTION helix_ai._canon_key(p_relid oid, p_key_columns name[], p_key jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
 SET search_path = pg_catalog
-SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
     v_expr text;
@@ -525,7 +538,7 @@ DECLARE
 BEGIN
     PERFORM helix_ai._check_key(p_key_columns, p_key);
     SELECT 'SELECT jsonb_build_object(' || string_agg(
-               format('%L, (($1 ->> %L)::%s)::text', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')'
+               format('%L, helix_ai._canon_text(($1 ->> %L)::%s)', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')'
     INTO v_expr
     FROM unnest(p_key_columns, helix_ai._key_types(p_relid, p_key_columns)) WITH ORDINALITY AS k(col, typ, ord);
     EXECUTE v_expr INTO v_key USING p_key;
@@ -767,6 +780,7 @@ BEGIN
     -- caller's jsonb: {"id": 1} and {"id": "1"} must not become two
     -- identities for one row (0.1.0 stored the caller's form, so a later
     -- DELETE, which tombstones the trigger's form, missed it).
+    PERFORM helix_ai._key_types(v_relid, v_source.key_columns);
     PERFORM helix_ai._check_key(v_source.key_columns, p_source_key);
     FOREACH v_col IN ARRAY v_source.key_columns LOOP
         v_conds := v_conds || format('%I = %L', v_col, p_source_key ->> v_col);
@@ -793,15 +807,20 @@ BEGIN
         RAISE EXCEPTION 'helix: no row matching % in %.%', p_source_key, v_source.schema_name, v_source.table_name;
     END IF;
 
-    -- The row exists, so its key is not 'deleted' (an INSERT reactivates
-    -- a tombstoned key), and this never needs the generation bump
-    -- _capture_change's upsert does; the generation this key is already at
-    -- is what the new job freezes.
+    -- Never revive a tombstone here: a DELETE can commit between the row
+    -- read above and this upsert, and only the capture trigger's INSERT
+    -- path may reactivate a key (with a new generation). The generation
+    -- this key is already at is what the new job freezes.
     INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
     VALUES (v_source.id, v_source.tenant, v_key, 'pending', v_digest)
     ON CONFLICT (source_id, source_key) DO UPDATE
         SET status = 'pending', source_digest = v_digest
+        WHERE helix_ai.derived_value.status <> 'deleted'
     RETURNING generation INTO v_generation;
+
+    IF v_generation IS NULL THEN
+        RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
+    END IF;
 
     INSERT INTO helix_ai.job (tenant, source_id, source_key, source_digest, source_generation, target_model, pipeline_version)
     VALUES (v_source.tenant, v_source.id, v_key, v_digest, v_generation, v_source.model_id || ':' || v_source.model_revision, v_source.pipeline_version)
@@ -1054,6 +1073,7 @@ BEGIN
     END IF;
 
     SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
+    PERFORM helix_ai._key_types(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns);
 
     FOREACH v_col IN ARRAY v_source.key_columns LOOP
         v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);

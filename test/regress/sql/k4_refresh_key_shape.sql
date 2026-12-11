@@ -52,6 +52,11 @@ SELECT helix_ai.register_source('public', 'k4_dom', 'k4-key-model', 'rev1', 'pip
 INSERT INTO public.k4_dom VALUES (1);
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": -1}');
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": 1}') IS NOT NULL AS refreshed;
+-- An array of a domain would run the domain's CHECK whenever a key is
+-- parsed, so such a key is rejected at registration.
+CREATE TABLE public.k4_tags (tags public.k4_positive[] PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'k4_tags', 'k4-key-model', 'rev1', 'pipeline-v1');
+DROP TABLE public.k4_tags;
 RESET helix.tenant;
 
 DROP TABLE public.k4_docs CASCADE;
