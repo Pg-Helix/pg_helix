@@ -12,6 +12,7 @@
 - Tracked columns: `register_source(..., p_columns name[])`. The digest covers the key and those columns only, so changes to other columns queue nothing, and `get_job_input` returns only the key and those columns.
 - Worker grants: `helix_ai.worker_grant (member, tenant, target_model)`, NULL matching anything. `claim_job` returns only granted jobs; `get_job_input` and `publish_result` refuse others, and `fail_job` returns false.
 - `backfill(source_id, batch)` queues a registered table's existing rows (those with no value or job yet) in batches; call it until it returns 0.
+- `examples/worker.py`, a reference worker (Python, psycopg 3), and `examples/docker-quickstart.sh`, which runs the quickstart and the worker in Docker with one command. CI runs the worker.
 - `helix_ai.check_install()` lists install problems: owner flags, objects not owned by the owner, internal functions executable by PUBLIC, registered tables that are gone or whose helix triggers are missing, disabled or call another function. Not granted to PUBLIC.
 - `job.closed_reason` (`done`, `superseded`, `tombstoned`, `dead_lettered`, or the outcome `publish_result` refused it with) and `job.last_error`. A dead-lettered job now also gets `completed_at`.
 

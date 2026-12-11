@@ -97,6 +97,17 @@ Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensu
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 
+
+## Run a worker
+
+[`examples/worker.py`](examples/worker.py) is a reference worker (Python, psycopg 3, about 100 lines): it claims a job, reads its input with `get_job_input`, runs the model, and publishes with `publish_result`, one call per transaction. It handles every outcome, gives the lease back with `fail_job` when the model fails, and exits when idle with `--once`. Its model is a deterministic stand-in (numbers from a hash of the row); put your model call in `run_model`.
+
+```sh
+python3 examples/worker.py --dsn "dbname=yourdb" --model embed-demo:rev1 --dims 3 --role helix_worker
+```
+
+[`examples/docker-quickstart.sh`](examples/docker-quickstart.sh) does everything in one command: PostgreSQL 17 in Docker, helix built from this checkout, the quickstart, then the worker turning five new rows `ready`. It took 68 seconds from a fresh clone with the `postgres:17` image already pulled. CI runs the worker the same way and checks all five rows end up `ready` with three numbers each.
+
 ## License
 
 [PostgreSQL License](LICENSE). See also [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
