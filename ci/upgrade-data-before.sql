@@ -49,6 +49,24 @@ SELECT j.* FROM helix_ai.claim_job('up-day-model:rev1', 300) AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"feb"') AS publish_feb;
 RESET DateStyle;
 
+-- char(3)[] keys: read as bpchar[], not character(1)[], so nothing is cut.
+CREATE TABLE public.up_tags (tags char(3)[] PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_tags', 'up-tag-model', 'rev1', 'pipeline-v1') AS tags_id \gset
+INSERT INTO public.up_tags VALUES ('{abc,abd}');
+SELECT j.* FROM helix_ai.claim_job('up-tag-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"tags"') AS publish_tags;
+
+-- float8 keys written with extra_float_digits = 0: '0.333333333333333' is
+-- not the stored double, so the key no longer finds its row and the row
+-- is queued again rather than left without a value.
+CREATE TABLE public.up_ratios (r float8 PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_ratios', 'up-ratio-model', 'rev1', 'pipeline-v1') AS ratios_id \gset
+SET extra_float_digits = 0;
+INSERT INTO public.up_ratios VALUES (1.0 / 3);
+SELECT j.* FROM helix_ai.claim_job('up-ratio-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"third"') AS publish_third;
+RESET extra_float_digits;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id

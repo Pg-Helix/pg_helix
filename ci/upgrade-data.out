@@ -66,12 +66,38 @@ SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'targ
 (1 row)
 
 RESET DateStyle;
+-- char(3)[] keys: read as bpchar[], not character(1)[], so nothing is cut.
+CREATE TABLE public.up_tags (tags char(3)[] PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_tags', 'up-tag-model', 'rev1', 'pipeline-v1') AS tags_id \gset
+INSERT INTO public.up_tags VALUES ('{abc,abd}');
+SELECT j.* FROM helix_ai.claim_job('up-tag-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"tags"') AS publish_tags;
+ publish_tags 
+--------------
+ ok
+(1 row)
+
+-- float8 keys written with extra_float_digits = 0: '0.333333333333333' is
+-- not the stored double, so the key no longer finds its row and the row
+-- is queued again rather than left without a value.
+CREATE TABLE public.up_ratios (r float8 PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_ratios', 'up-ratio-model', 'rev1', 'pipeline-v1') AS ratios_id \gset
+SET extra_float_digits = 0;
+INSERT INTO public.up_ratios VALUES (1.0 / 3);
+SELECT j.* FROM helix_ai.claim_job('up-ratio-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"third"') AS publish_third;
+ publish_third 
+---------------
+ ok
+(1 row)
+
+RESET extra_float_digits;
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
 ORDER BY 1, 2;
- table_name |            source_key            | status  | value 
-------------+----------------------------------+---------+-------
+ table_name |            source_key            | status  |  value  
+------------+----------------------------------+---------+---------
  up_days    | {"d": "01/02/2026"}              | ready   | "feb"
  up_days    | {"d": "02/01/2026"}              | pending | 
  up_docs    | {"id": "1"}                      | ready   | "v1"
@@ -83,7 +109,9 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
  up_events  | {"ts": "2026-01-03 05:00:00+05"} | pending | 
-(11 rows)
+ up_ratios  | {"r": "0.333333333333333"}       | ready   | "third"
+ up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
+(13 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -99,6 +127,8 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-03 05:00:00+05"}
 (6 rows)
 
+WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
+WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
 \set ON_ERROR_STOP 1
 SELECT helix_ai.version();
  version 
@@ -109,8 +139,8 @@ SELECT helix_ai.version();
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
 ORDER BY 1, 2;
- table_name |            source_key            | status  | value 
-------------+----------------------------------+---------+-------
+ table_name |            source_key            | status  | value  
+------------+----------------------------------+---------+--------
  up_days    | {"d": "2026-01-02"}              | pending | 
  up_days    | {"d": "2026-02-01"}              | pending | 
  up_docs    | {"id": "1"}                      | ready   | "v1"
@@ -119,7 +149,10 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
  up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | stale   | "c"
-(8 rows)
+ up_ratios  | {"r": "0.333333333333333"}       | deleted | 
+ up_ratios  | {"r": "0.3333333333333333"}      | pending | 
+ up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
+(11 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -132,7 +165,8 @@ ORDER BY 1, 2;
  up_docs    | {"id": "2"}
  up_events  | {"ts": "2026-01-02 00:00:00+00"}
  up_events  | {"ts": "2026-01-03 00:00:00+00"}
-(5 rows)
+ up_ratios  | {"r": "0.3333333333333333"}
+(6 rows)
 
 -- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';

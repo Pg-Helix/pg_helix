@@ -187,9 +187,9 @@ REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
 -- inside helix's own functions; for the same reason a key type must then
 -- be a base or enum type, or an array of one (no array of a domain, no
 -- composite or range type). No typmod is applied, so a too-long value fails
--- to match instead of being silently cut short: character and bit are
--- spelled bpchar and varbit, because a bare `character` or `bit` means
--- length 1. Raises if a key column no longer exists (renamed or dropped
+-- to match instead of being silently cut short: character and bit (and
+-- their arrays) are spelled bpchar and varbit, because a bare `character`
+-- or `bit` means length 1. Raises if a key column no longer exists (renamed or dropped
 -- after registration) or has an unsupported type.
 CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
 RETURNS text[]
@@ -211,7 +211,9 @@ BEGIN
         WHERE t.typtype = 'd'
     )
     SELECT array_agg(CASE b.typ WHEN 'bpchar'::regtype THEN 'pg_catalog.bpchar'
+                                WHEN 'bpchar[]'::regtype THEN 'pg_catalog.bpchar[]'
                                 WHEN 'bit'::regtype THEN 'pg_catalog.varbit'
+                                WHEN 'bit[]'::regtype THEN 'pg_catalog.varbit[]'
                                 ELSE b.typ::regtype::text END ORDER BY b.ord),
            bool_and(t.typtype IN ('b', 'e') AND (t.typelem = 0 OR e.typtype IN ('b', 'e')))
     INTO v_types, v_supported

@@ -72,7 +72,9 @@ BEGIN
         WHERE t.typtype = 'd'
     )
     SELECT array_agg(CASE b.typ WHEN 'bpchar'::regtype THEN 'pg_catalog.bpchar'
+                                WHEN 'bpchar[]'::regtype THEN 'pg_catalog.bpchar[]'
                                 WHEN 'bit'::regtype THEN 'pg_catalog.varbit'
+                                WHEN 'bit[]'::regtype THEN 'pg_catalog.varbit[]'
                                 ELSE b.typ::regtype::text END ORDER BY b.ord),
            bool_and(t.typtype IN ('b', 'e') AND (t.typelem = 0 OR e.typtype IN ('b', 'e')))
     INTO v_types, v_supported
@@ -571,10 +573,14 @@ $$;
 --     it fail with a deadlock, and it can simply be run again.
 --   - Each stored key is read as its columns' base types (no domain CHECK
 --     runs) and looked up in the table by equality, so it lands on the
---     row it names, under that row's own canonical key. Date and time
---     keys are only read when stored in ISO form: text written under
---     another DateStyle (01/02/2026) is ambiguous, and reading it as the
---     wrong day would attach a value to another row.
+--     row it names, under that row's own canonical key. A value is only
+--     read if its text cannot mean something else: a type whose text never
+--     depends on settings (integers, text, uuid, ...), a timestamptz in
+--     ISO form (its offset makes it exact), or text that prints back
+--     exactly as stored under the canonical settings. Anything else (a
+--     date written as 01/02/2026 under another DateStyle, a float written
+--     with fewer digits) is ambiguous, and guessing could attach a value
+--     to another row.
 --   - Keys that land on the same key are merged: the best status wins
 --     (ready > stale > pending > failed > deleted), with the group's
 --     highest generation; a 'ready' value merged with a pending, stale or
@@ -582,11 +588,12 @@ $$;
 --   - A key with no row becomes 'deleted' (value cleared); a live key gets
 --     the row's canonical digest; 'deleted' with a live row becomes
 --     'pending' with a new generation, as on any reactivation.
---   - A key that cannot be read is removed. If it held anything but a
---     tombstone, the row it belonged to cannot be told apart, so every row
---     of that table with no stored value is queued (WARNING).
---   - A source whose table is gone, is no longer a table, lost a key
---     column or has an unsupported key type is left as it is (WARNING).
+--   - A key that cannot be read is removed. If any key that held anything
+--     but a tombstone ends up with no row (unreadable, or its row is gone),
+--     every row of that table with no stored value is queued (WARNING).
+--   - A source whose table is gone, is no longer a table or lost a key
+--     column is left as it is (WARNING). A source whose key type 0.2.0
+--     does not support (see _key_types) stops the upgrade with a HINT.
 --   - Open jobs were issued against old keys and digests and can never
 --     publish: they are closed, and one new job is queued per pending or
 --     stale row.
@@ -623,11 +630,19 @@ BEGIN
             RAISE WARNING 'helix upgrade: source % (%.%) left as it is: the table no longer exists', s.id, s.schema_name, s.table_name;
             CONTINUE;
         END IF;
+        IF (SELECT count(*) FROM unnest(s.key_columns) AS k(col)
+            JOIN pg_attribute a ON a.attrelid = v_relid AND a.attname = k.col AND a.attnum > 0 AND NOT a.attisdropped)
+           <> array_length(s.key_columns, 1) THEN
+            RAISE WARNING 'helix upgrade: source % (%.%) left as it is: a key column (%) no longer exists', s.id, s.schema_name, s.table_name, s.key_columns;
+            CONTINUE;
+        END IF;
+        -- An unsupported key type would leave a registration whose every
+        -- job fails in 0.2.0, so stop instead.
         BEGIN
             PERFORM helix_ai._key_types(v_relid, s.key_columns);
         EXCEPTION WHEN OTHERS THEN
-            RAISE WARNING 'helix upgrade: source % (%.%) left as it is: %', s.id, s.schema_name, s.table_name, SQLERRM;
-            CONTINUE;
+            RAISE EXCEPTION 'helix upgrade: source % (%.%): %', s.id, s.schema_name, s.table_name, SQLERRM
+                USING HINT = 'Remove that registration before upgrading: DROP VIEW <table>_ai (if it belongs to it), DROP TRIGGER helix_ai_capture and helix_ai_no_truncate on the table if no other registration uses it, and DELETE FROM helix_ai.source WHERE id = <id> (as a superuser).';
         END;
         EXECUTE format('LOCK TABLE %s IN SHARE MODE', v_relid::regclass);
         v_ok := v_ok || s.id;
@@ -637,11 +652,15 @@ BEGIN
     FOR s IN SELECT * FROM helix_ai.source WHERE id = ANY (v_ok) ORDER BY id LOOP
         v_relid := format('%I.%I', s.schema_name, s.table_name)::regclass;
         v_types := helix_ai._key_types(v_relid, s.key_columns);
-        SELECT string_agg(format('pg_input_is_valid(dv.source_key ->> %L, %L)', k.col, k.typ)
-                          || CASE WHEN k.typ IN ('date', 'timestamp without time zone', 'timestamp with time zone')
-                                  THEN format(' AND (dv.source_key ->> %L ~ ''^[0-9]{4,}-'' OR dv.source_key ->> %L IN (''infinity'', ''-infinity''))', k.col, k.col)
-                                  ELSE '' END,
-                          ' AND ' ORDER BY k.ord),
+        SELECT string_agg(format('CASE WHEN pg_input_is_valid(dv.source_key ->> %1$L, %2$L) THEN %3$s ELSE false END', k.col, k.typ,
+                   CASE WHEN k.typ IN ('smallint', 'integer', 'bigint', 'numeric', 'text', 'character varying', 'pg_catalog.bpchar',
+                                       'name', 'uuid', 'boolean', 'oid')
+                        THEN 'true'
+                        WHEN k.typ = 'timestamp with time zone'
+                        THEN format('(dv.source_key ->> %1$L ~ ''^[0-9]{4,}-'' OR dv.source_key ->> %1$L IN (''infinity'', ''-infinity''))', k.col)
+                        ELSE format('((dv.source_key ->> %1$L)::%2$s)::text = dv.source_key ->> %1$L', k.col, k.typ)
+                   END),
+                   ' AND ' ORDER BY k.ord),
                'jsonb_build_object(' || string_agg(format('%L, ((dv.source_key ->> %L)::%s)::text', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')',
                string_agg(format('t.%I = ((m.new_key ->> %L)::%s)', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord)
         INTO v_valid, v_canon, v_conds
@@ -670,9 +689,13 @@ BEGIN
             v_valid, v_canon, s.schema_name, s.table_name, v_conds)
         USING s.id, s.key_columns
         LOOP
+            -- A stored value whose key no longer finds a row is either a
+            -- row that is really gone or a key that was misread; the two
+            -- cannot be told apart, so the table's rows without a value
+            -- are queued below.
+            v_lost := v_lost OR (NOT r.live AND r.status <> 'deleted');
             IF r.rn > 1 OR r.new_key IS NULL THEN
                 DELETE FROM helix_ai.derived_value WHERE source_id = s.id AND source_key = r.old_key;
-                v_lost := v_lost OR (r.new_key IS NULL AND r.status <> 'deleted');
             ELSE
                 UPDATE helix_ai.derived_value
                 SET source_key    = coalesce(r.row_key, r.new_key),
@@ -696,8 +719,10 @@ BEGIN
                 s.schema_name, s.table_name)
             USING s.id, s.key_columns, s.tenant;
             GET DIAGNOSTICS v_queued = ROW_COUNT;
-            RAISE WARNING 'helix upgrade: source % (%.%): some stored keys could not be read, so % row(s) with no stored value were queued',
-                s.id, s.schema_name, s.table_name, v_queued;
+            IF v_queued > 0 THEN
+                RAISE WARNING 'helix upgrade: source % (%.%): some stored values no longer match a row, so % row(s) with no stored value were queued',
+                    s.id, s.schema_name, s.table_name, v_queued;
+            END IF;
         END IF;
 
         UPDATE helix_ai.job SET completed_at = now()

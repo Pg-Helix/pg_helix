@@ -117,7 +117,7 @@ SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": 1}') IS NOT NULL AS r
 CREATE TABLE public.k4_tags (tags public.k4_positive[] PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'k4_tags', 'k4-key-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: the key of public.k4_tags ({tags}) has an unsupported type: a key column must be a base or enum type, or an array of one (a domain counts as its base type)
-CONTEXT:  PL/pgSQL function helix_ai._key_types(oid,name[]) line 29 at RAISE
+CONTEXT:  PL/pgSQL function helix_ai._key_types(oid,name[]) line 31 at RAISE
 SQL statement "SELECT helix_ai._key_types(v_relid, v_key_columns)"
 PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 42 at PERFORM
 DROP TABLE public.k4_tags;
