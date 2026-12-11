@@ -100,8 +100,14 @@ CREATE TABLE helix_ai.derived_value (
     -- key reactivates out of 'deleted' (see _capture_change); a job freezes
     -- the generation it was issued against in helix_ai.job.source_generation.
     generation    bigint NOT NULL DEFAULT 1,
-    PRIMARY KEY (source_id, source_key)
+    PRIMARY KEY (source_id, source_key),
+    -- A text copy of the key (0.2.0), indexed: under this table's row-level
+    -- security a lookup by the jsonb key cannot use its index (jsonb = is
+    -- not leakproof; text = is), so keyed lookups go through this.
+    source_key_text text GENERATED ALWAYS AS (source_key::text) STORED
 );
+
+CREATE INDEX derived_value_key_text_idx ON helix_ai.derived_value (source_id, source_key_text);
 
 ALTER TABLE helix_ai.derived_value ENABLE ROW LEVEL SECURITY;
 ALTER TABLE helix_ai.derived_value FORCE ROW LEVEL SECURITY;
@@ -455,16 +461,21 @@ BEGIN
     -- table (e.g. a revision cutover) is read from helix_ai.derived_value
     -- by its own source_id. register_source refuses a second tenant
     -- registering the same table before it gets here.
+    -- The key's text is computed in its own subquery (OFFSET 0 keeps it
+    -- there) so the join compares two text columns: text = is leakproof,
+    -- so under derived_value's row-level security a lookup of one row can
+    -- still use derived_value_key_text_idx (0.2.0).
     EXECUTE format(
         'CREATE VIEW %I.%I WITH (security_invoker = true) AS
          SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
          FROM %I.%I AS src
+         CROSS JOIN LATERAL (SELECT (%s)::text AS key OFFSET 0) AS k
          LEFT JOIN helix_ai.derived_value dv
-           ON dv.source_id = %L AND %s',
+           ON dv.source_id = %L AND dv.source_key_text = k.key',
         v_source.schema_name, v_source.table_name || '_ai',
         v_source.schema_name, v_source.table_name,
-        p_source_id,
-        helix_ai._source_key_expr(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns, 'src') || ' = dv.source_key'
+        helix_ai._source_key_expr(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns, 'src'),
+        p_source_id
     );
 
     -- A newly created object's privileges are private to its owner
@@ -940,7 +951,7 @@ BEGIN
         -- _enqueue keeps one open job per key (0.1.0 added one per write).
         IF NOT EXISTS (
             SELECT 1 FROM helix_ai.derived_value
-            WHERE source_id = v_source.id AND source_key = v_new_key
+            WHERE source_id = v_source.id AND source_key_text = v_new_key::text
               AND status = 'ready' AND source_digest = v_digest AND generation = v_generation
         ) THEN
             PERFORM helix_ai._enqueue(v_source, v_new_key, v_digest, v_generation, false);
@@ -1247,7 +1258,7 @@ BEGIN
         END;
         IF EXISTS (
             SELECT 1 FROM helix_ai.derived_value
-            WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
+            WHERE source_id = p_source_id AND source_key_text = v_key::text AND status = 'deleted'
         ) THEN
             RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
         END IF;
@@ -1268,7 +1279,7 @@ BEGIN
     ON CONFLICT (source_id, source_key) DO NOTHING;
 
     SELECT status INTO v_status FROM helix_ai.derived_value
-    WHERE source_id = v_source.id AND source_key = v_key
+    WHERE source_id = v_source.id AND source_key_text = v_key::text
     FOR UPDATE;
     IF NOT FOUND THEN
         -- The registration was removed concurrently (its sidecar rows cascade).
@@ -1292,7 +1303,7 @@ BEGIN
 
     -- The generation this key is already at is what the new job freezes.
     UPDATE helix_ai.derived_value SET status = 'pending', source_digest = v_digest
-    WHERE source_id = v_source.id AND source_key = v_key
+    WHERE source_id = v_source.id AND source_key_text = v_key::text
     RETURNING generation INTO v_generation;
 
     -- A job not yet claimed for this exact row is returned rather than
@@ -1451,7 +1462,7 @@ BEGIN
         SET status = 'failed'
         WHERE (source_id, source_key) IN (
             SELECT source_id, source_key FROM helix_ai.derived_value
-            WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+            WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
               AND source_digest = v_job.source_digest AND generation = v_job.source_generation
               AND status = 'pending'
             FOR UPDATE SKIP LOCKED);
@@ -1553,7 +1564,7 @@ BEGIN
     -- its own earlier attempt) serialize; re-check the job under it.
     SELECT status, source_digest, generation INTO v_dv_status, v_dv_digest, v_dv_generation
     FROM helix_ai.derived_value
-    WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+    WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
     FOR UPDATE;
     SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id FOR UPDATE;
     IF v_job.job_id IS NULL THEN
@@ -1613,7 +1624,7 @@ BEGIN
     -- The sidecar row is locked and matches this job: store the value.
     UPDATE helix_ai.derived_value
     SET value = p_value, status = 'ready', generated_at = now()
-    WHERE source_id = v_job.source_id AND source_key = v_job.source_key;
+    WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text;
     UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'done' WHERE job_id = p_job_id;
 
     RETURN 'ok';
@@ -1736,7 +1747,7 @@ BEGIN
     -- commit between this check and the base-table read below.
     SELECT status, generation INTO v_dv_status, v_generation
     FROM helix_ai.derived_value
-    WHERE source_id = v_job.source_id AND source_key = v_job.source_key
+    WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
     FOR SHARE;
 
     IF v_dv_status IS NULL OR v_dv_status = 'deleted' OR v_generation <> v_job.source_generation THEN
