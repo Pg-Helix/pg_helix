@@ -19,18 +19,23 @@ SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'targ
 SELECT helix_ai.request_refresh(:docs_id, '{"id": 2}') IS NOT NULL AS refreshed_with_numeric_key;
 DELETE FROM public.up_docs WHERE id = 3;
 
--- timestamptz keys: row a published in UTC; then, from another time zone,
--- row b inserted and row a deleted (the delete tombstoned a second key and
--- left a's value 'ready').
+-- timestamptz keys: rows a and c published in UTC; then, from another time
+-- zone, row b inserted, row a deleted (the delete tombstoned a second key
+-- and left a's value 'ready') and row c changed (a second key, 'pending',
+-- next to c's 'ready' one).
 CREATE TABLE public.up_events (ts timestamptz PRIMARY KEY, body text);
 SELECT helix_ai.register_source('public', 'up_events', 'up-tz-model', 'rev1', 'pipeline-v1') AS events_id \gset
 SET TimeZone = 'UTC';
 INSERT INTO public.up_events VALUES ('2026-01-01 00:00:00+00', 'a');
 SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"a"') AS publish_row_a;
+INSERT INTO public.up_events VALUES ('2026-01-03 00:00:00+00', 'c');
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"c"') AS publish_row_c;
 SET TimeZone = 'Asia/Karachi';
 INSERT INTO public.up_events VALUES ('2026-01-02 00:00:00+00', 'b');
 DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
+UPDATE public.up_events SET body = 'c2' WHERE ts = '2026-01-03 00:00:00+00';
 RESET TimeZone;
 
 -- State before the upgrade.

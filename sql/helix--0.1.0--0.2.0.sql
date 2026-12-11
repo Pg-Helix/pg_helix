@@ -15,16 +15,33 @@ REVOKE ALL ON FUNCTION helix_ai._row_key_jsonb(name[], record) FROM PUBLIC;
 -- Function definitions below are copied verbatim from helix--0.2.0.sql;
 -- ci/upgrade-check.sh fails if they drift.
 
+DROP FUNCTION helix_ai._source_key_expr(name[], name);
+
 CREATE FUNCTION helix_ai._canon_text(anyelement)
 RETURNS text
 LANGUAGE sql
 STABLE
+PARALLEL SAFE
 SET search_path = pg_catalog
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$ SELECT $1::text $$;
 
 REVOKE ALL ON FUNCTION helix_ai._canon_text(anyelement) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai._canon_text(anyelement) TO PUBLIC;
+
+CREATE FUNCTION helix_ai._row_digest(row_value record)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+BEGIN
+    RETURN md5(row_value::text);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._row_digest(record) FROM PUBLIC;
 
 CREATE FUNCTION helix_ai._caller()
 RETURNS text
@@ -34,6 +51,74 @@ SET search_path = pg_catalog
 AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text ELSE current_setting('role') END $$;
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
+
+CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    v_types text[];
+BEGIN
+    WITH RECURSIVE base(col, ord, typ) AS (
+        SELECT k.col, k.ord, a.atttypid
+        FROM unnest(p_key_columns) WITH ORDINALITY AS k(col, ord)
+        JOIN pg_attribute a ON a.attrelid = p_relid AND a.attname = k.col AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT b.col, b.ord, t.typbasetype
+        FROM base b JOIN pg_type t ON t.oid = b.typ
+        WHERE t.typtype = 'd'
+    )
+    SELECT array_agg(CASE WHEN b.typ = 'bpchar'::regtype THEN 'pg_catalog.bpchar' ELSE b.typ::regtype::text END ORDER BY b.ord)
+    INTO v_types
+    FROM base b JOIN pg_type t ON t.oid = b.typ
+    WHERE t.typtype <> 'd';
+
+    IF coalesce(array_length(v_types, 1), 0) <> array_length(p_key_columns, 1) THEN
+        RAISE EXCEPTION 'helix: a key column of % (%) no longer exists', p_relid::regclass, p_key_columns;
+    END IF;
+    RETURN v_types;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._key_types(oid, name[]) FROM PUBLIC;
+
+CREATE FUNCTION helix_ai._check_key(p_key_columns name[], p_key jsonb)
+RETURNS void
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+    IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(p_key) AS k)
+       IS DISTINCT FROM (SELECT array_agg(c::text ORDER BY c::text) FROM unnest(p_key_columns) AS c) THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._check_key(name[], jsonb) FROM PUBLIC;
+
+CREATE FUNCTION helix_ai._source_key_expr(p_relid oid, key_columns name[], alias name)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$
+    SELECT 'jsonb_build_object(' || string_agg(
+        CASE WHEN k.typ IN ('smallint', 'integer', 'bigint', 'numeric', 'text', 'character varying', 'pg_catalog.bpchar',
+                            'name', 'uuid', 'boolean', 'oid')
+             THEN format('%L, (%I.%I)::text', k.col, alias, k.col)
+             ELSE format('%L, helix_ai._canon_text(%I.%I)', k.col, alias, k.col)
+        END, ', ' ORDER BY k.ord) || ')'
+    FROM unnest(key_columns, helix_ai._key_types(p_relid, key_columns)) WITH ORDINALITY AS k(col, typ, ord);
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._source_key_expr(oid, name[], name) FROM PUBLIC;
 
 CREATE FUNCTION helix_ai._canon_key(p_relid oid, p_key_columns name[], p_key jsonb)
 RETURNS jsonb
@@ -46,21 +131,11 @@ DECLARE
     v_expr text;
     v_key  jsonb;
 BEGIN
-    IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
-        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
-    END IF;
-    IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(p_key) AS k)
-       IS DISTINCT FROM (SELECT array_agg(c::text ORDER BY c::text) FROM unnest(p_key_columns) AS c) THEN
-        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
-    END IF;
-
+    PERFORM helix_ai._check_key(p_key_columns, p_key);
     SELECT 'SELECT jsonb_build_object(' || string_agg(
-               format('%L, (($1 ->> %L)::%s)::text', a.attname, a.attname, format_type(a.atttypid, a.atttypmod)),
-               ', ' ORDER BY k.ord) || ')'
+               format('%L, (($1 ->> %L)::%s)::text', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')'
     INTO v_expr
-    FROM unnest(p_key_columns) WITH ORDINALITY AS k(col, ord)
-    JOIN pg_attribute a ON a.attrelid = p_relid AND a.attname = k.col AND NOT a.attisdropped;
-
+    FROM unnest(p_key_columns, helix_ai._key_types(p_relid, p_key_columns)) WITH ORDINALITY AS k(col, typ, ord);
     EXECUTE v_expr INTO v_key USING p_key;
     RETURN v_key;
 END;
@@ -68,14 +143,49 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai._canon_key(oid, name[], jsonb) FROM PUBLIC;
 
-CREATE OR REPLACE FUNCTION helix_ai._source_key_expr(key_columns name[], alias name)
-RETURNS text
-LANGUAGE sql
-IMMUTABLE
-SET search_path = pg_catalog
+CREATE OR REPLACE FUNCTION helix_ai._create_enriched_view(p_source_id bigint)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
 AS $$
-    SELECT 'jsonb_build_object(' || string_agg(format('%L, helix_ai._canon_text(%I.%I)', col, alias, col), ', ') || ')'
-    FROM unnest(key_columns) AS col;
+DECLARE
+    v_source helix_ai.source%ROWTYPE;
+BEGIN
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
+
+    -- Plain CREATE, never CREATE OR REPLACE: this view joins one fixed
+    -- source_id, and register_source only calls this for a table's FIRST
+    -- binding in a tenant. Replacing it would silently repoint existing
+    -- readers at another binding (or another tenant's, whose rows RLS
+    -- hides, turning every ai_value NULL). A later binding for the same
+    -- table (e.g. a revision cutover) is read from helix_ai.derived_value
+    -- by its own source_id. A second tenant registering the same table
+    -- fails here with "relation already exists", loudly.
+    EXECUTE format(
+        'CREATE VIEW %I.%I WITH (security_invoker = true) AS
+         SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
+         FROM %I.%I AS src
+         LEFT JOIN helix_ai.derived_value dv
+           ON dv.source_id = %L AND %s',
+        v_source.schema_name, v_source.table_name || '_ai',
+        v_source.schema_name, v_source.table_name,
+        p_source_id,
+        helix_ai._source_key_expr(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns, 'src') || ' = dv.source_key'
+    );
+
+    -- A newly created object's privileges are private to its owner
+    -- (helix_owner, since this function is SECURITY DEFINER) until
+    -- granted -- without this, "a plain SELECT against the resulting
+    -- enriched view reads the stored sidecar value" (the whole point of
+    -- register_source being PUBLIC-executable) is false for every real
+    -- caller, since none of them are helix_owner. Safe to grant broadly:
+    -- security_invoker means the real access control is still the
+    -- querying role's own privilege on the base table and
+    -- helix_ai.derived_value (RLS'd), exactly like register_source itself
+    -- being PUBLIC-executable doesn't bypass has_table_privilege.
+    EXECUTE format('GRANT SELECT ON %I.%I TO PUBLIC', v_source.schema_name, v_source.table_name || '_ai');
+END;
 $$;
 
 CREATE OR REPLACE FUNCTION helix_ai._row_key_jsonb(key_columns name[], row_value record)
@@ -132,7 +242,7 @@ BEGIN
             END IF;
         END IF;
 
-        v_digest := md5(NEW::text);
+        v_digest := helix_ai._row_digest(NEW);
 
         INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest, generation)
         VALUES (v_source.id, v_source.tenant, v_new_key, 'pending', v_digest, 1)
@@ -285,7 +395,6 @@ RETURNS uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai
-SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
     v_source     helix_ai.source%ROWTYPE;
@@ -305,40 +414,49 @@ BEGIN
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name;
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
 
     IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on source % to request a refresh', p_source_id;
     END IF;
 
-    -- From here on only the canonical key is used, never the caller's
-    -- jsonb: {"id": 1} and {"id": "1"} must not become two identities for
-    -- one row (0.1.0 stored the caller's form, so a later DELETE, which
-    -- tombstones the trigger's form, missed it).
-    v_key := helix_ai._canon_key(v_relid, v_source.key_columns, p_source_key);
-
-    IF EXISTS (
-        SELECT 1 FROM helix_ai.derived_value
-        WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
-    ) THEN
-        RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
-    END IF;
-
+    -- The caller's key finds the row (read in the caller's own settings,
+    -- like any WHERE clause: an untyped literal takes the column's base
+    -- type, so no domain CHECK runs and nothing is truncated). The key
+    -- stored from here on is built from that row, never taken from the
+    -- caller's jsonb: {"id": 1} and {"id": "1"} must not become two
+    -- identities for one row (0.1.0 stored the caller's form, so a later
+    -- DELETE, which tombstones the trigger's form, missed it).
+    PERFORM helix_ai._check_key(v_source.key_columns, p_source_key);
     FOREACH v_col IN ARRAY v_source.key_columns LOOP
-        v_conds := v_conds || format('%I = %L', v_col, v_key ->> v_col);
+        v_conds := v_conds || format('%I = %L', v_col, p_source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT md5(t::text) FROM %I.%I AS t WHERE %s',
+    EXECUTE format('SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
-    INTO v_digest;
+    INTO v_digest, v_key
+    USING v_source.key_columns;
 
     IF v_digest IS NULL THEN
-        RAISE EXCEPTION 'helix: no row matching % in %.%', v_key, v_source.schema_name, v_source.table_name;
+        -- No row: say whether the key is a deleted one, if it parses.
+        BEGIN
+            v_key := helix_ai._canon_key(v_relid, v_source.key_columns, p_source_key);
+        EXCEPTION WHEN OTHERS THEN
+            v_key := NULL;
+        END;
+        IF EXISTS (
+            SELECT 1 FROM helix_ai.derived_value
+            WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
+        ) THEN
+            RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
+        END IF;
+        RAISE EXCEPTION 'helix: no row matching % in %.%', p_source_key, v_source.schema_name, v_source.table_name;
     END IF;
 
-    -- Already confirmed not 'deleted' above, so this never needs the
-    -- reactivation generation-bump _capture_change's upsert does; the
-    -- generation this key is already at is what the new job freezes.
+    -- The row exists, so its key is not 'deleted' (an INSERT reactivates
+    -- a tombstoned key), and this never needs the generation bump
+    -- _capture_change's upsert does; the generation this key is already at
+    -- is what the new job freezes.
     INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
     VALUES (v_source.id, v_source.tenant, v_key, 'pending', v_digest)
     ON CONFLICT (source_id, source_key) DO UPDATE
@@ -401,7 +519,7 @@ BEGIN
         v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT to_jsonb(t), md5(t::text) FROM %I.%I AS t WHERE %s',
+    EXECUTE format('SELECT to_jsonb(t), helix_ai._row_digest(t) FROM %I.%I AS t WHERE %s',
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
     INTO v_input, v_digest;
 
@@ -429,21 +547,31 @@ $$;
 -- several keys and its digest could match no current reader. Runs once,
 -- as the superuser running ALTER EXTENSION (row-level security does not
 -- apply), under the canonical settings.
---   - Each stored key is parsed as its columns' types and printed back
---     canonically. Keys that collapse to the same canonical key are merged:
---     the best status wins (ready > stale > pending > failed > deleted),
---     with the highest generation of the group.
+--   - Writes are stopped first: SHARE locks on every registered table
+--     (waits for writers already in flight), then EXCLUSIVE locks on
+--     helix_ai's tables. Run the upgrade when registered tables are quiet;
+--     an application transaction holding locks in another order can make
+--     it fail with a deadlock, and it can simply be run again.
+--   - Each stored key is parsed as its columns' base types and printed
+--     back canonically (no domain CHECK runs). Keys that collapse to the
+--     same canonical key are merged: the best status wins (ready > stale >
+--     pending > failed > deleted), with the group's highest generation; if
+--     a 'ready' value was merged with a pending or stale change, it becomes
+--     'stale' so the change is processed.
 --   - The result is checked against the table as it is now: a key with no
 --     row becomes 'deleted' (value cleared); a live key gets the row's
---     canonical digest ('ready' stays ready; 'deleted' becomes 'pending'
---     with a new generation, as on any reactivation).
+--     canonical digest; 'deleted' with a live row becomes 'pending' with a
+--     new generation, as on any reactivation.
 --   - A key that does not parse as its columns' types matches no row: it
 --     is marked 'deleted'.
+--   - A source whose table is gone, is no longer a table, or lost a key
+--     column is left as it is, with a WARNING.
 --   - Open jobs were issued against old keys and digests and can never
 --     publish: they are closed, and one new job is queued per pending or
 --     stale row.
---   - Each <table>_ai view is re-pointed at the canonical join (see
---     _canon_text), keeping its owner, grants and dependent objects.
+--   - Each <table>_ai view is re-pointed at the canonical join, keeping
+--     its owner, grants and dependent objects. Its binding is read from
+--     the view itself.
 CREATE FUNCTION helix_ai._upgrade_0_2_0() RETURNS void
 LANGUAGE plpgsql
 SET search_path = pg_catalog, helix_ai
@@ -453,26 +581,42 @@ DECLARE
     s        helix_ai.source%ROWTYPE;
     r        record;
     v_relid  oid;
+    v_types  text[];
     v_valid  text;
     v_canon  text;
-    v_rowkey text;
     v_view   regclass;
+    v_def    text;
+    v_id     bigint;
     v_sql    text;
+    v_ok     bigint[] := '{}';
 BEGIN
+    -- Which sources can be migrated; lock their tables before helix_ai's.
     FOR s IN SELECT * FROM helix_ai.source ORDER BY id LOOP
         SELECT c.oid INTO v_relid
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = s.schema_name AND c.relname = s.table_name;
+        WHERE n.nspname = s.schema_name AND c.relname = s.table_name AND c.relkind IN ('r', 'p');
         IF v_relid IS NULL THEN
-            CONTINUE;  -- registered table no longer exists: nothing to compare against
+            RAISE WARNING 'helix upgrade: source % (%.%) skipped: the table no longer exists', s.id, s.schema_name, s.table_name;
+            CONTINUE;
         END IF;
+        IF (SELECT count(*) FROM unnest(s.key_columns) AS k(col)
+            JOIN pg_attribute a ON a.attrelid = v_relid AND a.attname = k.col AND a.attnum > 0 AND NOT a.attisdropped)
+           <> array_length(s.key_columns, 1) THEN
+            RAISE WARNING 'helix upgrade: source % (%.%) skipped: a key column (%) no longer exists', s.id, s.schema_name, s.table_name, s.key_columns;
+            CONTINUE;
+        END IF;
+        EXECUTE format('LOCK TABLE %s IN SHARE MODE', v_relid::regclass);
+        v_ok := v_ok || s.id;
+    END LOOP;
+    LOCK TABLE helix_ai.source, helix_ai.derived_value, helix_ai.job IN EXCLUSIVE MODE;
 
-        SELECT string_agg(format('pg_input_is_valid(dv.source_key ->> %L, %L)', a.attname, format_type(a.atttypid, a.atttypmod)), ' AND ' ORDER BY k.ord),
-               'jsonb_build_object(' || string_agg(format('%L, ((dv.source_key ->> %L)::%s)::text', a.attname, a.attname, format_type(a.atttypid, a.atttypmod)), ', ' ORDER BY k.ord) || ')',
-               'jsonb_build_object(' || string_agg(format('%L, (t.%I)::text', a.attname, a.attname), ', ' ORDER BY k.ord) || ')'
-        INTO v_valid, v_canon, v_rowkey
-        FROM unnest(s.key_columns) WITH ORDINALITY AS k(col, ord)
-        JOIN pg_attribute a ON a.attrelid = v_relid AND a.attname = k.col AND NOT a.attisdropped;
+    FOR s IN SELECT * FROM helix_ai.source WHERE id = ANY (v_ok) ORDER BY id LOOP
+        v_relid := format('%I.%I', s.schema_name, s.table_name)::regclass;
+        v_types := helix_ai._key_types(v_relid, s.key_columns);
+        SELECT string_agg(format('pg_input_is_valid(dv.source_key ->> %L, %L)', k.col, k.typ), ' AND ' ORDER BY k.ord),
+               'jsonb_build_object(' || string_agg(format('%L, ((dv.source_key ->> %L)::%s)::text', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')'
+        INTO v_valid, v_canon
+        FROM unnest(s.key_columns, v_types) WITH ORDINALITY AS k(col, typ, ord);
 
         -- rn > 1 rows come first, so a duplicate is deleted before the
         -- group's kept row takes over the canonical key.
@@ -481,17 +625,18 @@ BEGIN
                  SELECT dv.source_key AS old_key, dv.status, dv.generation,
                         CASE WHEN %s THEN %s END AS new_key
                  FROM helix_ai.derived_value dv WHERE dv.source_id = $1),
-             cur AS (SELECT %s AS k, md5(t::text) AS d FROM %I.%I AS t)
+             cur AS (SELECT helix_ai._row_key_jsonb($2, t) AS k, helix_ai._row_digest(t) AS d FROM %I.%I AS t)
              SELECT m.old_key, m.new_key, m.status, cur.d AS cur_digest, cur.k IS NOT NULL AS live,
-                    row_number() OVER w AS rn, max(m.generation) OVER w AS max_gen
+                    row_number() OVER w AS rn, max(m.generation) OVER w AS max_gen,
+                    bool_or(m.status IN (''pending'', ''stale'')) OVER w AS group_open
              FROM m LEFT JOIN cur ON cur.k = m.new_key
              WINDOW w AS (PARTITION BY coalesce(m.new_key, m.old_key)
                           ORDER BY CASE m.status WHEN ''ready'' THEN 1 WHEN ''stale'' THEN 2 WHEN ''pending'' THEN 3
                                                  WHEN ''failed'' THEN 4 ELSE 5 END, m.old_key::text
                           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
              ORDER BY rn DESC',
-            v_valid, v_canon, v_rowkey, s.schema_name, s.table_name)
-        USING s.id
+            v_valid, v_canon, s.schema_name, s.table_name)
+        USING s.id, s.key_columns
         LOOP
             IF r.rn > 1 THEN
                 DELETE FROM helix_ai.derived_value WHERE source_id = s.id AND source_key = r.old_key;
@@ -500,6 +645,7 @@ BEGIN
                 SET source_key    = coalesce(r.new_key, r.old_key),
                     status        = CASE WHEN NOT r.live THEN 'deleted'
                                          WHEN r.status = 'deleted' THEN 'pending'
+                                         WHEN r.status = 'ready' AND r.group_open THEN 'stale'
                                          ELSE r.status END,
                     value         = CASE WHEN r.live THEN value END,
                     source_digest = CASE WHEN r.live THEN r.cur_digest END,
@@ -519,13 +665,21 @@ BEGIN
         ORDER BY dv.source_key;
     END LOOP;
 
-    -- Views: one per registered table, owned by its first binding (see
-    -- _create_enriched_view). Not extension members, and an extension
-    -- script may not CREATE OR REPLACE a non-member, so each one joins the
-    -- extension just long enough to be replaced.
-    FOR s IN SELECT DISTINCT ON (schema_name, table_name) * FROM helix_ai.source ORDER BY schema_name, table_name, id LOOP
+    -- Views: not extension members, and an extension script may not CREATE
+    -- OR REPLACE a non-member, so each one joins the extension just long
+    -- enough to be replaced. The binding a view shows is the source_id in
+    -- its own join, as _create_enriched_view wrote it.
+    FOR s IN SELECT DISTINCT ON (schema_name, table_name) * FROM helix_ai.source WHERE id = ANY (v_ok)
+             ORDER BY schema_name, table_name, id LOOP
         v_view := to_regclass(format('%I.%I', s.schema_name, s.table_name || '_ai'));
         CONTINUE WHEN v_view IS NULL;
+        v_def := pg_get_viewdef(v_view);
+        v_id := (regexp_match(v_def, 'dv\.source_id = ''(\d+)''::bigint'))[1]::bigint;
+        IF v_id IS NULL OR NOT v_id = ANY (v_ok) THEN
+            RAISE WARNING 'helix upgrade: view % left as it is: its binding (%) is not a migrated source', v_view, v_id;
+            CONTINUE;
+        END IF;
+        SELECT * INTO s FROM helix_ai.source WHERE id = v_id;
         v_sql := format(
             'CREATE OR REPLACE VIEW %I.%I WITH (security_invoker = true) AS
              SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
@@ -535,7 +689,7 @@ BEGIN
             s.schema_name, s.table_name || '_ai',
             s.schema_name, s.table_name,
             s.id,
-            helix_ai._source_key_expr(s.key_columns, 'src') || ' = dv.source_key');
+            helix_ai._source_key_expr(format('%I.%I', s.schema_name, s.table_name)::regclass, s.key_columns, 'src') || ' = dv.source_key');
         BEGIN
             EXECUTE format('ALTER EXTENSION helix ADD VIEW %s', v_view);
             EXECUTE v_sql;

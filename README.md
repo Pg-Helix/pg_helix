@@ -66,7 +66,7 @@ Functions in schema `helix_ai` in 0.1.0 (unchanged so far in 0.2.0), with the si
 | `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
 | `version()` | `text` | PUBLIC |
 
-Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...), so they don't depend on the session's own settings, and `get_job_input` returns timestamps in UTC. `request_refresh` takes `p_source_key` as a JSON object with exactly the table's primary-key columns, for example `{"id": 1}`. 0.2.0 (unreleased); in 0.1.0 these depend on the session's settings and on the key's JSON form.
+Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...), so they don't depend on the session's own settings, and `get_job_input` returns timestamps in UTC. `request_refresh` takes `p_source_key` as a JSON object with exactly the table's primary-key columns, for example `{"id": 1}`, read in the caller's own settings like a `WHERE` clause. 0.2.0 (unreleased); in 0.1.0 these depend on the session's settings and on the key's JSON form.
 
 `publish_outcome` is one of `ok`, `stale_lease`, `stale_source`, `model_mismatch`, `pipeline_mismatch`, `tombstoned` or `dead_lettered`. `p_target_model` is `<model_id>:<model_revision>`.
 

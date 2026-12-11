@@ -127,9 +127,12 @@ LEFT JOIN helix_ai.derived_value dv ON dv.source_id = s.id;
 -- timestamptz prints in the session's TimeZone, floats follow
 -- extra_float_digits, ...). Two sessions with different settings would
 -- otherwise see two different identities for the same row. Every function
--- that builds a key or a digest carries this exact SET list, so the text is
--- the same in every session:
+-- that builds a stored key or digest carries this exact SET list, so the
+-- text is the same in every session:
 --   SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+-- Looking a row up by a caller's key is different: that literal is read in
+-- the caller's own settings, like any WHERE clause, and the stored key is
+-- then built from the row it finds.
 --
 -- _canon_text is the one-value form, for SQL that runs in the caller's
 -- session (the enriched view's join). It reads only its argument, so it
@@ -139,12 +142,29 @@ CREATE FUNCTION helix_ai._canon_text(anyelement)
 RETURNS text
 LANGUAGE sql
 STABLE
+PARALLEL SAFE
 SET search_path = pg_catalog
 SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$ SELECT $1::text $$;
 
 REVOKE ALL ON FUNCTION helix_ai._canon_text(anyelement) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai._canon_text(anyelement) TO PUBLIC;
+
+-- _row_digest: the canonical digest of a whole row. The one place that
+-- defines it, for the capture trigger, request_refresh and get_job_input.
+CREATE FUNCTION helix_ai._row_digest(row_value record)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+BEGIN
+    RETURN md5(row_value::text);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._row_digest(record) FROM PUBLIC;
 
 -- _caller: the real caller's effective role, not current_user. Inside a
 -- SECURITY DEFINER function current_user is already the function's owner
@@ -161,25 +181,89 @@ AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text 
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
 
--- _source_key_expr builds the SQL text of the jsonb object expression that
--- both the enriched view's join predicate and (in K3) publish_result must
--- use to identify a row -- one place defines the encoding so the two can
--- never drift apart. alias is the table alias the generated expression
--- reads columns from (e.g. "src"). Every identifier is passed through
--- format('%I', ...): key_columns ultimately comes from a real PRIMARY KEY's
--- column names, but this function makes no assumption about that -- it is
--- not safe to build this from caller-supplied text.
-CREATE FUNCTION helix_ai._source_key_expr(key_columns name[], alias name)
-RETURNS text
-LANGUAGE sql
-IMMUTABLE
+-- _key_types: for each key column, the type to parse a key value as when
+-- it must be parsed explicitly. A domain is replaced by its base type, so
+-- the domain's CHECK constraints (which can call any function) never run
+-- inside helix's own functions; no typmod is applied, so a too-long value
+-- fails to match instead of being silently truncated. character is
+-- spelled bpchar, because a bare `character` means character(1).
+-- Raises if a key column no longer exists (renamed or dropped after
+-- registration).
+CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
 SET search_path = pg_catalog
 AS $$
-    SELECT 'jsonb_build_object(' || string_agg(format('%L, helix_ai._canon_text(%I.%I)', col, alias, col), ', ') || ')'
-    FROM unnest(key_columns) AS col;
+DECLARE
+    v_types text[];
+BEGIN
+    WITH RECURSIVE base(col, ord, typ) AS (
+        SELECT k.col, k.ord, a.atttypid
+        FROM unnest(p_key_columns) WITH ORDINALITY AS k(col, ord)
+        JOIN pg_attribute a ON a.attrelid = p_relid AND a.attname = k.col AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT b.col, b.ord, t.typbasetype
+        FROM base b JOIN pg_type t ON t.oid = b.typ
+        WHERE t.typtype = 'd'
+    )
+    SELECT array_agg(CASE WHEN b.typ = 'bpchar'::regtype THEN 'pg_catalog.bpchar' ELSE b.typ::regtype::text END ORDER BY b.ord)
+    INTO v_types
+    FROM base b JOIN pg_type t ON t.oid = b.typ
+    WHERE t.typtype <> 'd';
+
+    IF coalesce(array_length(v_types, 1), 0) <> array_length(p_key_columns, 1) THEN
+        RAISE EXCEPTION 'helix: a key column of % (%) no longer exists', p_relid::regclass, p_key_columns;
+    END IF;
+    RETURN v_types;
+END;
 $$;
 
-REVOKE ALL ON FUNCTION helix_ai._source_key_expr(name[], name) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._key_types(oid, name[]) FROM PUBLIC;
+
+-- _check_key: a caller-supplied key must be a JSON object with exactly the
+-- table's key columns.
+CREATE FUNCTION helix_ai._check_key(p_key_columns name[], p_key jsonb)
+RETURNS void
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+    IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(p_key) AS k)
+       IS DISTINCT FROM (SELECT array_agg(c::text ORDER BY c::text) FROM unnest(p_key_columns) AS c) THEN
+        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._check_key(name[], jsonb) FROM PUBLIC;
+
+-- _source_key_expr builds the SQL text of the jsonb object expression the
+-- enriched view joins on, from the FROM-clause alias it reads columns from
+-- (e.g. "src"). It must produce the same text _row_key_jsonb does. Key
+-- types whose text never depends on session settings (integers, text,
+-- uuid, ...) are cast directly, which keeps the join cheap; any other type
+-- goes through _canon_text. Every identifier goes through format('%I').
+CREATE FUNCTION helix_ai._source_key_expr(p_relid oid, key_columns name[], alias name)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$
+    SELECT 'jsonb_build_object(' || string_agg(
+        CASE WHEN k.typ IN ('smallint', 'integer', 'bigint', 'numeric', 'text', 'character varying', 'pg_catalog.bpchar',
+                            'name', 'uuid', 'boolean', 'oid')
+             THEN format('%L, (%I.%I)::text', k.col, alias, k.col)
+             ELSE format('%L, helix_ai._canon_text(%I.%I)', k.col, alias, k.col)
+        END, ', ' ORDER BY k.ord) || ')'
+    FROM unnest(key_columns, helix_ai._key_types(p_relid, key_columns)) WITH ORDINALITY AS k(col, typ, ord);
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._source_key_expr(oid, name[], name) FROM PUBLIC;
 
 -- _create_enriched_view builds <schema>.<table>_ai: every column of the
 -- registered table, plus ai_value/ai_status/ai_generated_at from the one
@@ -217,7 +301,7 @@ BEGIN
         v_source.schema_name, v_source.table_name || '_ai',
         v_source.schema_name, v_source.table_name,
         p_source_id,
-        helix_ai._source_key_expr(v_source.key_columns, 'src') || ' = dv.source_key'
+        helix_ai._source_key_expr(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns, 'src') || ' = dv.source_key'
     );
 
     -- A newly created object's privileges are private to its owner
@@ -422,13 +506,12 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai._row_key_jsonb(name[], record) FROM PUBLIC;
 
--- _canon_key turns a caller-supplied key into the canonical key without
--- needing the row: each value is parsed as its column's type and printed
--- back under the canonical settings, so {"id": 1}, {"id": "1"} and
--- {"ts": "2026-01-01 05:00:00+05"} vs {"ts": "2026-01-01 00:00:00+00"} each
--- collapse to one key, the same one _row_key_jsonb builds from the row.
--- The key must be an object with exactly key_columns; a value that does
--- not parse as its column's type raises the type's own input error.
+-- _canon_key turns a caller-supplied key into canonical form without the
+-- row: each value is parsed as its column's (base) type and printed back
+-- under the canonical settings. Only used to name a key whose row was not
+-- found (request_refresh's error path): a found row's key is always built
+-- from the row itself, since values that compare equal can print
+-- differently (numeric 1 and 1.0, citext 'ABC' and 'abc').
 CREATE FUNCTION helix_ai._canon_key(p_relid oid, p_key_columns name[], p_key jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -440,21 +523,11 @@ DECLARE
     v_expr text;
     v_key  jsonb;
 BEGIN
-    IF p_key IS NULL OR jsonb_typeof(p_key) <> 'object' THEN
-        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
-    END IF;
-    IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(p_key) AS k)
-       IS DISTINCT FROM (SELECT array_agg(c::text ORDER BY c::text) FROM unnest(p_key_columns) AS c) THEN
-        RAISE EXCEPTION 'helix: source key % must be a JSON object with exactly the key columns %', p_key, p_key_columns;
-    END IF;
-
+    PERFORM helix_ai._check_key(p_key_columns, p_key);
     SELECT 'SELECT jsonb_build_object(' || string_agg(
-               format('%L, (($1 ->> %L)::%s)::text', a.attname, a.attname, format_type(a.atttypid, a.atttypmod)),
-               ', ' ORDER BY k.ord) || ')'
+               format('%L, (($1 ->> %L)::%s)::text', k.col, k.col, k.typ), ', ' ORDER BY k.ord) || ')'
     INTO v_expr
-    FROM unnest(p_key_columns) WITH ORDINALITY AS k(col, ord)
-    JOIN pg_attribute a ON a.attrelid = p_relid AND a.attname = k.col AND NOT a.attisdropped;
-
+    FROM unnest(p_key_columns, helix_ai._key_types(p_relid, p_key_columns)) WITH ORDINALITY AS k(col, typ, ord);
     EXECUTE v_expr INTO v_key USING p_key;
     RETURN v_key;
 END;
@@ -534,7 +607,7 @@ BEGIN
             END IF;
         END IF;
 
-        v_digest := md5(NEW::text);
+        v_digest := helix_ai._row_digest(NEW);
 
         INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest, generation)
         VALUES (v_source.id, v_source.tenant, v_new_key, 'pending', v_digest, 1)
@@ -662,7 +735,6 @@ RETURNS uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai
-SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
     v_source     helix_ai.source%ROWTYPE;
@@ -682,40 +754,49 @@ BEGIN
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name;
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
 
     IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on source % to request a refresh', p_source_id;
     END IF;
 
-    -- From here on only the canonical key is used, never the caller's
-    -- jsonb: {"id": 1} and {"id": "1"} must not become two identities for
-    -- one row (0.1.0 stored the caller's form, so a later DELETE, which
-    -- tombstones the trigger's form, missed it).
-    v_key := helix_ai._canon_key(v_relid, v_source.key_columns, p_source_key);
-
-    IF EXISTS (
-        SELECT 1 FROM helix_ai.derived_value
-        WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
-    ) THEN
-        RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
-    END IF;
-
+    -- The caller's key finds the row (read in the caller's own settings,
+    -- like any WHERE clause: an untyped literal takes the column's base
+    -- type, so no domain CHECK runs and nothing is truncated). The key
+    -- stored from here on is built from that row, never taken from the
+    -- caller's jsonb: {"id": 1} and {"id": "1"} must not become two
+    -- identities for one row (0.1.0 stored the caller's form, so a later
+    -- DELETE, which tombstones the trigger's form, missed it).
+    PERFORM helix_ai._check_key(v_source.key_columns, p_source_key);
     FOREACH v_col IN ARRAY v_source.key_columns LOOP
-        v_conds := v_conds || format('%I = %L', v_col, v_key ->> v_col);
+        v_conds := v_conds || format('%I = %L', v_col, p_source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT md5(t::text) FROM %I.%I AS t WHERE %s',
+    EXECUTE format('SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM %I.%I AS t WHERE %s',
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
-    INTO v_digest;
+    INTO v_digest, v_key
+    USING v_source.key_columns;
 
     IF v_digest IS NULL THEN
-        RAISE EXCEPTION 'helix: no row matching % in %.%', v_key, v_source.schema_name, v_source.table_name;
+        -- No row: say whether the key is a deleted one, if it parses.
+        BEGIN
+            v_key := helix_ai._canon_key(v_relid, v_source.key_columns, p_source_key);
+        EXCEPTION WHEN OTHERS THEN
+            v_key := NULL;
+        END;
+        IF EXISTS (
+            SELECT 1 FROM helix_ai.derived_value
+            WHERE source_id = p_source_id AND source_key = v_key AND status = 'deleted'
+        ) THEN
+            RAISE EXCEPTION 'helix: source key % is deleted; cannot request a refresh', v_key;
+        END IF;
+        RAISE EXCEPTION 'helix: no row matching % in %.%', p_source_key, v_source.schema_name, v_source.table_name;
     END IF;
 
-    -- Already confirmed not 'deleted' above, so this never needs the
-    -- reactivation generation-bump _capture_change's upsert does; the
-    -- generation this key is already at is what the new job freezes.
+    -- The row exists, so its key is not 'deleted' (an INSERT reactivates
+    -- a tombstoned key), and this never needs the generation bump
+    -- _capture_change's upsert does; the generation this key is already at
+    -- is what the new job freezes.
     INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
     VALUES (v_source.id, v_source.tenant, v_key, 'pending', v_digest)
     ON CONFLICT (source_id, source_key) DO UPDATE
@@ -978,7 +1059,7 @@ BEGIN
         v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);
     END LOOP;
 
-    EXECUTE format('SELECT to_jsonb(t), md5(t::text) FROM %I.%I AS t WHERE %s',
+    EXECUTE format('SELECT to_jsonb(t), helix_ai._row_digest(t) FROM %I.%I AS t WHERE %s',
         v_source.schema_name, v_source.table_name, array_to_string(v_conds, ' AND '))
     INTO v_input, v_digest;
 

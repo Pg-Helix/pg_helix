@@ -15,6 +15,9 @@ RESET ROLE;
 -- Another time zone sees the same key: the enriched view still matches...
 SET TimeZone = 'Asia/Karachi';
 SELECT ts, ai_status FROM public.k4_events_ai;
+-- A caller's key is read in the caller's own settings, like any WHERE
+-- clause: local 05:00 in Karachi is the row stored at 00:00 UTC.
+SELECT helix_ai.request_refresh(:k4_tz_source_id, '{"ts": "2026-01-01 05:00:00"}') IS NOT NULL AS refreshed_local_time;
 -- ...and a DELETE tombstones that key, not a second one.
 DELETE FROM public.k4_events;
 SELECT source_key, status FROM helix_ai.derived_value WHERE source_id = :k4_tz_source_id;

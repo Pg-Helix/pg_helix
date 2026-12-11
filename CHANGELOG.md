@@ -9,7 +9,7 @@
 ### Changed
 
 - Row keys, row digests and the row a worker receives from `get_job_input` are built under fixed settings (`TimeZone` UTC, `DateStyle` ISO, `IntervalStyle` postgres, `extra_float_digits` 3, `bytea_output` hex, `lc_monetary` C), whatever the session's own settings. A worker's input shows timestamps in UTC.
-- `request_refresh` accepts only a JSON object with exactly the table's key columns. Each value is read as its column's type, so `{"id": 1}` and `{"id": "1"}` name the same row. Anything else is rejected.
+- `request_refresh` accepts only a JSON object with exactly the table's key columns, and anything else is rejected. The values find the row the way a `WHERE` clause would, in the caller's own settings (a `timestamptz` without an offset is read in the caller's `TimeZone`). The key stored for the refresh is then built from the row it found, so `{"id": 1}`, `{"id": "1"}` and, for a `numeric` key stored as `1.0`, `{"id": 1}` all refresh that one row under its one key. A value longer than its column allows matches nothing instead of being cut short, and a domain's `CHECK` constraints are not run.
 
 ### Fixed
 
@@ -21,7 +21,8 @@
 
 ### Upgrade notes (from 0.1.0)
 
-- The upgrade re-encodes every stored key and digest. Keys that name the same row are merged (best status wins), a key whose row no longer exists becomes `deleted`, and a live row's digest is recomputed from the row as it is now (a `ready` value stays `ready`). Open jobs are closed and one new job is queued per `pending` or `stale` row, so workers holding a lease during the upgrade get `stale_lease`.
+- Run the upgrade while nothing writes to registered tables. It takes `SHARE` locks on every registered table (waiting for writes already in flight), then `EXCLUSIVE` locks on helix's own tables, until it commits. An application transaction that holds locks in another order can make it fail with a deadlock; run it again.
+- The upgrade re-encodes every stored key and digest. Keys that name the same row are merged (best status wins, except that a `ready` value merged with a newer pending change becomes `stale`), a key whose row no longer exists becomes `deleted`, and a live row's digest is recomputed from the row as it is now (a `ready` value stays `ready`). Open jobs are closed and one new job is queued per `pending` or `stale` row, so workers holding a lease during the upgrade get `stale_lease`. A registration whose table is gone or lost a key column is left unchanged, with a `WARNING`.
 - Each `<table>_ai` view is replaced in place with the new join, keeping its owner, grants and dependent objects. If a registered table's columns changed after it was registered, the replacement fails and the upgrade stops with a hint.
 - CI runs this on a 0.1.0 install seeded with the broken states above (`ci/upgrade-data-before.sql`, `ci/upgrade-data-after.sql`).
 

@@ -11,11 +11,13 @@ FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
 WHERE j.completed_at IS NULL AND NOT j.dead_letter
 ORDER BY 1, 2::text;
 
--- A worker in yet another time zone reads and publishes the migrated job.
+-- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';
-SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
-SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
-SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"b"') AS publish_row_b;
+CREATE TEMP TABLE claimed AS SELECT * FROM helix_ai.claim_job('up-tz-model:rev1', 300);
+INSERT INTO claimed SELECT * FROM helix_ai.claim_job('up-tz-model:rev1', 300);
+SELECT helix_ai.get_job_input(job_id, lease_epoch) AS input FROM claimed ORDER BY source_key::text;
+SELECT source_key, helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"new"') AS publish
+FROM claimed ORDER BY source_key::text;
 
 -- The views join on the canonical key from any session.
 SELECT ts, body, ai_status, ai_value FROM public.up_events_ai ORDER BY ts;
