@@ -12,11 +12,14 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k4_pt_1 is a partition; register its partitioned table instead
 CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 39 at RAISE
--- A role without TRIGGER on it is told only that.
+-- A role that may not register it (here not even a tenant member) learns
+-- nothing about the table.
 SET ROLE helix_worker;
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
-ERROR:  helix: insufficient privilege on public.k4_pt_1 to register it (TRIGGER privilege required)
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 31 at RAISE
+ERROR:  helix: role helix_worker is not a member of tenant 'k4-tenant'
+HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
+CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
+PL/pgSQL function register_source(name,name,text,text,text,integer,text) line 10 at assignment
 RESET ROLE;
 -- A row in the reordered partition: the worker gets its input (the digest
 -- is of the row as the parent returns it) and publishes it.
@@ -108,6 +111,7 @@ HINT:  Grant helix_owner TRIGGER on the partition and USAGE on its schema, then 
 -- A caller with TRIGGER on the table but not on a partition does not get
 -- the partition guarded.
 CREATE ROLE k4_part_app;
+GRANT helix_app TO k4_part_app;
 GRANT USAGE ON SCHEMA helix_ai TO k4_part_app;
 GRANT TRIGGER ON public.k4_pt TO k4_part_app;
 CREATE TABLE public.k4_pt_5 PARTITION OF public.k4_pt FOR VALUES FROM (400) TO (500);
@@ -140,7 +144,7 @@ GROUP BY c.relname ORDER BY 1;
 RESET helix.tenant;
 INSERT INTO public.k4_pt VALUES (5, 'z');
 ERROR:  helix: write to public.k4_pt with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
-CONTEXT:  PL/pgSQL function _capture_change() line 101 at RAISE
+CONTEXT:  PL/pgSQL function _capture_change() line 105 at RAISE
 DROP TABLE public.k4_pt CASCADE;
 NOTICE:  drop cascades to view k4_pt_ai
 DROP OWNED BY k4_part_app;

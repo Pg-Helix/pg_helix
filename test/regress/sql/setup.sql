@@ -12,6 +12,7 @@ CREATE EXTENSION helix;
 -- test/concurrency's original `\i _install.sql`).
 CREATE ROLE helix_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
 CREATE ROLE helix_worker NOLOGIN;
+CREATE ROLE helix_app NOLOGIN;
 
 \i sql/helix_post_install_ownership.sql
 
@@ -36,6 +37,15 @@ GRANT EXECUTE ON FUNCTION helix_ai.get_job_input(uuid, integer) TO helix_worker;
 -- on to create is covered automatically.
 GRANT CREATE ON SCHEMA public TO helix_owner;
 ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+
+-- Tenant membership (0.2.0): members of helix_app may act for the tenants
+-- the test files use. The tests run as a superuser, which is a member of
+-- every role; a test that acts as another role grants it helix_app.
+INSERT INTO helix_ai.tenant_member (tenant, member)
+SELECT t, 'helix_app' FROM unnest(ARRAY[
+    'acme', 'other-tenant', 'status-tenant', 'injection-tenant', 'registrar-tenant', 'revoked-tenant',
+    'k3-tenant', 'refresh-auth-tenant', 'revcheck-tenant', 'revcheck-other-tenant',
+    'cap-tenant', 'cap-other-tenant', 'k4-tenant', 'k5-tenant']) AS t;
 
 SELECT helix_ai.version();
 SELECT nspname FROM pg_namespace WHERE nspname = 'helix_ai';

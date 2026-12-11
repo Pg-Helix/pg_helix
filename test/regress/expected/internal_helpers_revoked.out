@@ -12,6 +12,8 @@ SELECT has_function_privilege('public', 'helix_ai._source_key_expr(oid, name[], 
 -- functions run the helpers as the owner.
 CREATE TABLE public.revoked_items (id bigint PRIMARY KEY, body text);
 CREATE ROLE helix_test_revoked_app NOLOGIN;
+-- A member of the tenants the tests use (0.2.0 tenant membership).
+GRANT helix_app TO helix_test_revoked_app;
 GRANT USAGE ON SCHEMA helix_ai TO helix_test_revoked_app;
 GRANT SELECT, INSERT, TRIGGER ON public.revoked_items TO helix_test_revoked_app;
 GRANT SELECT ON helix_ai.derived_value TO helix_test_revoked_app;

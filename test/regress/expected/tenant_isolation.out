@@ -4,6 +4,8 @@ SELECT helix_ai.register_source('public', 'notes', 'embed-v1', 'rev1', 'pipeline
 CREATE ROLE helix_test_reader NOLOGIN;
 GRANT USAGE ON SCHEMA helix_ai TO helix_test_reader;
 GRANT SELECT ON helix_ai.source, helix_ai.derived_value, helix_ai.status TO helix_test_reader;
+-- The reader may act for acme only (0.2.0 tenant membership).
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('acme', 'helix_test_reader');
 SET ROLE helix_test_reader;
 -- acme's registrations (widgets, order_lines from earlier tests) are
 -- visible with the acme tenant set...
@@ -21,19 +23,20 @@ SELECT schema_name, table_name FROM helix_ai.source WHERE table_name = 'notes';
 -------------+------------
 (0 rows)
 
--- Switching tenant context reveals other-tenant's own row...
+-- Setting helix.tenant to a tenant the reader is not a member of shows
+-- nothing: the setting alone proves nothing (0.1.0 showed other-tenant's
+-- rows here).
 SET helix.tenant = 'other-tenant';
 SELECT schema_name, table_name FROM helix_ai.source WHERE table_name = 'notes';
  schema_name | table_name 
 -------------+------------
- public      | notes
-(1 row)
-
--- ...and now hides acme's.
-SELECT schema_name, table_name FROM helix_ai.source WHERE table_name = 'widgets';
- schema_name | table_name 
--------------+------------
 (0 rows)
+
+SELECT count(*) FROM helix_ai.derived_value;
+ count 
+-------
+     0
+(1 row)
 
 -- No tenant set at all: FORCE ROW LEVEL SECURITY + current_setting(..., true)
 -- returning NULL means the policy can never match, so nothing is visible.
@@ -45,6 +48,19 @@ SELECT count(*) FROM helix_ai.source;
 (1 row)
 
 RESET ROLE;
+-- Once a member of other-tenant, the reader sees its row, and not acme's.
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('other-tenant', 'helix_test_reader');
+SET ROLE helix_test_reader;
+SET helix.tenant = 'other-tenant';
+SELECT schema_name, table_name FROM helix_ai.source WHERE table_name IN ('notes', 'widgets');
+ schema_name | table_name 
+-------------+------------
+ public      | notes
+(1 row)
+
+RESET helix.tenant;
+RESET ROLE;
+DELETE FROM helix_ai.tenant_member WHERE member = 'helix_test_reader'::regrole;
 REVOKE ALL ON helix_ai.source, helix_ai.derived_value, helix_ai.status FROM helix_test_reader;
 REVOKE USAGE ON SCHEMA helix_ai FROM helix_test_reader;
 DROP ROLE helix_test_reader;

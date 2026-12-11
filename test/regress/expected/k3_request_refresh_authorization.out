@@ -21,8 +21,11 @@ INSERT INTO public.k3_refresh_auth VALUES (1, 'alpha');
 SET ROLE helix_worker;
 SET helix.tenant = 'refresh-auth-tenant';
 SELECT helix_ai.request_refresh(:k3_refresh_auth_source_id, jsonb_build_object('id', '1'));
-ERROR:  helix: insufficient privilege on source 17 to request a refresh
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 25 at RAISE
+ERROR:  helix: role helix_worker is not a member of tenant 'refresh-auth-tenant'
+HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
+CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
+SQL statement "SELECT helix_ai._tenant()"
+PL/pgSQL function request_refresh(bigint,jsonb) line 14 at PERFORM
 RESET ROLE;
 -- Positive control: an ordinary role that genuinely has SELECT on the
 -- table (the normal "application" shape helix_app plays in the Foundry
@@ -30,6 +33,8 @@ RESET ROLE;
 -- grant -- the authorization fix must not have removed the original
 -- "no direct table grants needed from helix_ai itself" design intent.
 CREATE ROLE helix_test_app_reader NOLOGIN;
+-- A member of the tenants the tests use (0.2.0 tenant membership).
+GRANT helix_app TO helix_test_app_reader;
 GRANT USAGE ON SCHEMA helix_ai TO helix_test_app_reader;
 GRANT SELECT ON public.k3_refresh_auth TO helix_test_app_reader;
 SET ROLE helix_test_app_reader;

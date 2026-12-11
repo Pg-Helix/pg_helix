@@ -65,3 +65,7 @@ RESET helix.tenant;
 -- superseded, so it gets stale_source.
 SELECT helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"x"') AS leased_publish
 FROM public.up_lease;
+
+-- 0.1.0 had no tenant membership: each tenant with registrations got a
+-- NULL member (every role), so the writes above still worked.
+SELECT tenant, member FROM helix_ai.tenant_member ORDER BY 1, 2;

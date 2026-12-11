@@ -72,10 +72,90 @@ CREATE FUNCTION helix_ai._caller()
 RETURNS text
 LANGUAGE sql
 STABLE
+PARALLEL SAFE
 SET search_path = pg_catalog
 AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text ELSE current_setting('role') END $$;
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
+
+-- Tenant membership (0.2.0). helix.tenant is a setting any session can
+-- change, so on its own it names a tenant without proving anything. A role
+-- may act for a tenant (register, refresh, write a registered table, read
+-- its rows through RLS) only if a row here names the tenant and a role
+-- whose privileges it has (pg_has_role USAGE), or a NULL member (every
+-- role). Roles are stored by OID: renaming one keeps its rows, and a role
+-- dropped and created again under the same name gets none of them. The
+-- role checked is the session's (login role, or SET ROLE), as in helix's
+-- privilege checks, not the owner of an enclosing SECURITY DEFINER
+-- function. Only the extension owner or a superuser edits this table.
+CREATE TABLE helix_ai.tenant_member (
+    tenant text NOT NULL,
+    member regrole,
+    UNIQUE NULLS NOT DISTINCT (tenant, member)
+);
+
+-- _is_member: may the session's role (see _caller) act for p_tenant?
+-- SECURITY DEFINER so the RLS policies below can call it for any role
+-- without that role reading tenant_member.
+CREATE FUNCTION helix_ai._is_member(p_tenant text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+PARALLEL SAFE
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM helix_ai.tenant_member tm
+        WHERE tm.tenant = p_tenant
+          AND (tm.member IS NULL
+               OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                          WHERE r.oid = tm.member
+                            AND pg_catalog.pg_has_role(helix_ai._caller(), r.oid, 'USAGE')))
+    )
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._is_member(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai._is_member(text) TO PUBLIC;
+
+-- _tenant: the session's tenant, after checking the caller may act for it.
+-- NULL when helix.tenant is unset (callers keep their own message for that).
+CREATE FUNCTION helix_ai._tenant()
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_tenant text := NULLIF(current_setting('helix.tenant', true), '');
+BEGIN
+    IF v_tenant IS NOT NULL AND NOT helix_ai._is_member(v_tenant) THEN
+        RAISE EXCEPTION 'helix: role % is not a member of tenant %', helix_ai._caller(), quote_literal(v_tenant)
+            USING HINT = 'The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).';
+    END IF;
+    RETURN v_tenant;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._tenant() FROM PUBLIC;
+
+-- Reads under RLS need membership too. helix's own SECURITY DEFINER
+-- functions run as the extension owner and pass: they checked the tenant
+-- with _tenant() first, or (worker calls) took it from the job.
+ALTER POLICY source_tenant_isolation ON helix_ai.source
+    USING (tenant = current_setting('helix.tenant', true)
+           AND (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai')
+                OR (SELECT helix_ai._is_member(current_setting('helix.tenant', true)))))
+    WITH CHECK (tenant = current_setting('helix.tenant', true)
+           AND (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai')
+                OR (SELECT helix_ai._is_member(current_setting('helix.tenant', true)))));
+ALTER POLICY derived_value_tenant_isolation ON helix_ai.derived_value
+    USING (tenant = current_setting('helix.tenant', true)
+           AND (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai')
+                OR (SELECT helix_ai._is_member(current_setting('helix.tenant', true)))))
+    WITH CHECK (tenant = current_setting('helix.tenant', true)
+           AND (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai')
+                OR (SELECT helix_ai._is_member(current_setting('helix.tenant', true)))));
 
 CREATE FUNCTION helix_ai._key_types(p_relid oid, p_key_columns name[])
 RETURNS text[]
@@ -259,6 +339,10 @@ DECLARE
     v_digest     text;
     v_generation bigint;
 BEGIN
+    -- The writer must be a member of the tenant it set (0.2.0).
+    -- ponytail: one membership lookup per row; a per-transaction cache
+    -- would have to live somewhere the writer cannot set.
+    PERFORM helix_ai._tenant();
     -- On a partitioned table this trigger is a clone on the leaf partition
     -- the row is in, so TG_RELID is that partition: the registration is on
     -- one of its ancestors (pg_partition_ancestors returns nothing for a
@@ -378,8 +462,8 @@ DECLARE
     v_existing    helix_ai.source%ROWTYPE;
     v_part        regclass;
 BEGIN
-    v_tenant := current_setting('helix.tenant', true);
-    IF v_tenant IS NULL OR v_tenant = '' THEN
+    v_tenant := helix_ai._tenant();
+    IF v_tenant IS NULL THEN
         RAISE EXCEPTION 'helix: helix.tenant is not set for this session; register_source needs a tenant context';
     END IF;
 
@@ -549,6 +633,7 @@ DECLARE
     v_lookup_key jsonb;
     v_status     helix_ai.pseudo_column_status;
 BEGIN
+    PERFORM helix_ai._tenant();
     SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
     IF v_source.id IS NULL THEN
         RAISE EXCEPTION 'helix: source % not registered', p_source_id;
@@ -1218,3 +1303,22 @@ WHERE job_id IN (
     WHERE rn > 1);
 CREATE UNIQUE INDEX job_one_open_per_key ON helix_ai.job (source_id, source_key)
     WHERE completed_at IS NULL AND NOT dead_letter;
+
+-- 0.1.0 let any role act for any tenant. Keep that for the tenants already
+-- registered, so the upgrade does not stop every write, and say so.
+DO $$
+DECLARE
+    v_tenants text;
+BEGIN
+    WITH added AS (
+        INSERT INTO helix_ai.tenant_member (tenant, member)
+        SELECT DISTINCT tenant, NULL::regrole FROM helix_ai.source
+        ON CONFLICT DO NOTHING
+        RETURNING tenant
+    )
+    SELECT string_agg(quote_literal(tenant), ', ' ORDER BY tenant) INTO v_tenants FROM added;
+    IF v_tenants IS NOT NULL THEN
+        RAISE WARNING 'helix upgrade: every role may still act for tenant(s) %, as in 0.1.0', v_tenants
+            USING HINT = 'Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.';
+    END IF;
+END $$;
