@@ -6,10 +6,26 @@
 
 - Upgrade path from 0.1.0: run `ALTER EXTENSION helix UPDATE TO '0.2.0'` as a superuser, then run the post-install ownership script again. CI checks that an install upgraded this way matches a fresh 0.2.0 install in every catalog entry it lists (`ci/catalog.sql`: functions, tables, columns, views, indexes, constraints, policies, enum labels, owners, privileges and `pg_init_privs`).
 
+### Changed
+
+- Row keys, row digests and the row a worker receives from `get_job_input` are built under fixed settings (`TimeZone` UTC, `DateStyle` ISO, `IntervalStyle` postgres, `extra_float_digits` 3, `bytea_output` hex, `lc_monetary` C), whatever the session's own settings. A worker's input shows timestamps in UTC.
+- `request_refresh` accepts only a JSON object with exactly the table's key columns, and anything else is rejected. The values find the row the way a `WHERE` clause would, in the caller's own settings (a `timestamptz` without an offset is read in the caller's `TimeZone`). The key stored for the refresh is then built from the row it found, so `{"id": 1}`, `{"id": "1"}` and, for a `numeric` key stored as `1.0`, `{"id": 1}` all refresh that one row under its one key. A value longer than its column allows matches nothing instead of being cut short, and a domain's `CHECK` constraints are not run. A key whose value was concurrently deleted is refused, never revived.
+- `register_source` rejects a table whose key type is not a base or enum type or an array of one (after reading a domain as its base type): an array of a domain, or a composite or range key, would run a domain's `CHECK` inside helix's functions whenever a key is parsed.
+
 ### Fixed
 
+- A `timestamptz` (or other settings-dependent) primary key written in one time zone and deleted from another left the row's value `ready` with a second, tombstoned key, and a late result for the deleted row was accepted. Keys are now the same in every session.
+- `request_refresh` with a key in a different JSON form (`{"id": 1}`) created a second identity for the row, which a `DELETE` did not tombstone, so a late result for the deleted row was accepted.
+- A worker whose session settings (for example `TimeZone`) differed from the writer's always got `stale_source` from `get_job_input`, and a no-op `UPDATE` from such a session re-queued the row.
 - `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
 - CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
+
+### Upgrade notes (from 0.1.0)
+
+- Run the upgrade while nothing writes to registered tables. It takes `SHARE` locks on every registered table (waiting for writes already in flight), then `EXCLUSIVE` locks on helix's own tables, until it commits. An application transaction that holds locks in another order can make it fail with a deadlock; run it again.
+- The upgrade re-encodes every stored key and digest. Each stored key is looked up in the table by equality and moved to that row's own key. Keys that land on the same row are merged (best status wins, except that a `ready` value merged with a pending, stale or failed change becomes `stale`), a key whose row no longer exists becomes `deleted`, and a live row's digest is recomputed from the row as it is now (a `ready` value stays `ready`). Open jobs are closed and one new job is queued per `pending` or `stale` row, so workers holding a lease during the upgrade get `stale_lease`. A stored key is only read if its text cannot mean something else (a type whose text never depends on settings, a `timestamptz` in ISO form, or text that prints back exactly as stored); a key such as a date stored as `01/02/2026` under another `DateStyle` is not guessed. When a stored value ends up with no row (its key was unreadable or its row is gone), every row of that table without a stored value is queued, with a `WARNING`. A registration whose table is gone or lost a key column is left unchanged, with a `WARNING`. A registration whose key type 0.2.0 does not support stops the upgrade with a hint on removing it.
+- Each `<table>_ai` view is replaced in place with the new join, keeping its owner, grants and dependent objects. If a registered table's columns changed after it was registered, the replacement fails and the upgrade stops with a hint.
+- CI runs this on a 0.1.0 install seeded with the broken states above (`ci/upgrade-data-before.sql`, `ci/upgrade-data-after.sql`).
 
 ## 0.1.0 (2026-12-08)
 

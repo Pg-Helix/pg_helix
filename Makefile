@@ -5,7 +5,8 @@ REGRESS      = setup register_basic register_composite_key register_rejects_keyl
                k3_capture_and_claim k3_publish_result_cas k3_tombstone k3_lease_expiry k3_worker_role_boundary \
                k3_generation_fence k3_dead_letter k3_claim_model_scope k3_get_job_input \
                k3_request_refresh_authorization \
-               k3_model_revision_identity capture_requires_tenant internal_helpers_revoked \
+               k3_model_revision_identity capture_requires_tenant \
+               k4_canonical_key_timezone k4_refresh_key_shape k4_digest_settings internal_helpers_revoked \
                teardown
 
 PG_CONFIG ?= pg_config

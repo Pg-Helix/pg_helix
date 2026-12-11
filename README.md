@@ -55,7 +55,7 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 
 ## API
 
-Functions in schema `helix_ai` in 0.1.0 (unchanged so far in 0.2.0), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
+Functions in schema `helix_ai` in 0.1.0 (same signatures so far in 0.2.0; behaviour changes are in [CHANGELOG.md](CHANGELOG.md)), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
 
 | Function | Returns | Who can call |
 |---|---|---|
@@ -66,11 +66,13 @@ Functions in schema `helix_ai` in 0.1.0 (unchanged so far in 0.2.0), with the si
 | `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
 | `version()` | `text` | PUBLIC |
 
+Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...), so they don't depend on the session's own settings, and `get_job_input` returns timestamps in UTC. `request_refresh` takes `p_source_key` as a JSON object with exactly the table's primary-key columns, for example `{"id": 1}`, read in the caller's own settings like a `WHERE` clause. 0.2.0 (unreleased); in 0.1.0 these depend on the session's settings and on the key's JSON form.
+
 `publish_outcome` is one of `ok`, `stale_lease`, `stale_source`, `model_mismatch`, `pipeline_mismatch`, `tombstoned` or `dead_lettered`. `p_target_model` is `<model_id>:<model_revision>`.
 
 Views: `<schema>.<table>_ai` (the table plus `ai_value`, `ai_status`, `ai_generated_at`) and `helix_ai.status`.
 
-Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments. 0.2.0 (unreleased) revokes this.
+Internal, not for direct use: `_capture_change`, `_create_enriched_view`, `_ensure_capture_trigger`, `_reject_truncate`, `_row_key_jsonb`, `_source_key_expr`, `_tombstone_key`, and in 0.2.0 also `_canon_text`, `_canon_key`, `_caller`, `_check_key`, `_key_types` and `_row_digest`. In 0.1.0, `_source_key_expr` and `_row_key_jsonb` can still be executed by PUBLIC. They run with the caller's own privileges and read only their arguments. 0.2.0 (unreleased) revokes this; its only PUBLIC-executable internal function is `_canon_text`, which every `<table>_ai` view calls and which reads only its argument.
 
 Known limitations are listed in [CHANGELOG.md](CHANGELOG.md).
 

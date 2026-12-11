@@ -1,0 +1,224 @@
+\set ON_ERROR_STOP 1
+GRANT CREATE ON SCHEMA public TO helix_owner;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, TRIGGER ON TABLES TO helix_owner;
+SET helix.tenant = 'up';
+-- Integer keys: row 1 published, row 2 refreshed with a numeric key (a
+-- second identity in 0.1.0), row 3 deleted.
+CREATE TABLE public.up_docs (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_docs', 'up-model', 'rev1', 'pipeline-v1') AS docs_id \gset
+INSERT INTO public.up_docs VALUES (1, 'one');
+INSERT INTO public.up_docs VALUES (2, 'two');
+INSERT INTO public.up_docs VALUES (3, 'three');
+SELECT j.* FROM helix_ai.claim_job('up-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"v1"') AS publish_row_1;
+ publish_row_1 
+---------------
+ ok
+(1 row)
+
+SELECT helix_ai.request_refresh(:docs_id, '{"id": 2}') IS NOT NULL AS refreshed_with_numeric_key;
+ refreshed_with_numeric_key 
+----------------------------
+ t
+(1 row)
+
+DELETE FROM public.up_docs WHERE id = 3;
+-- timestamptz keys: rows a and c published in UTC; then, from another time
+-- zone, row b inserted, row a deleted (the delete tombstoned a second key
+-- and left a's value 'ready') and row c changed (a second key, 'pending',
+-- next to c's 'ready' one).
+CREATE TABLE public.up_events (ts timestamptz PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_events', 'up-tz-model', 'rev1', 'pipeline-v1') AS events_id \gset
+SET TimeZone = 'UTC';
+INSERT INTO public.up_events VALUES ('2026-01-01 00:00:00+00', 'a');
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"a"') AS publish_row_a;
+ publish_row_a 
+---------------
+ ok
+(1 row)
+
+INSERT INTO public.up_events VALUES ('2026-01-03 00:00:00+00', 'c');
+SELECT j.* FROM helix_ai.claim_job('up-tz-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"c"') AS publish_row_c;
+ publish_row_c 
+---------------
+ ok
+(1 row)
+
+SET TimeZone = 'Asia/Karachi';
+INSERT INTO public.up_events VALUES ('2026-01-02 00:00:00+00', 'b');
+DELETE FROM public.up_events WHERE ts = '2026-01-01 00:00:00+00';
+UPDATE public.up_events SET body = 'c2' WHERE ts = '2026-01-03 00:00:00+00';
+RESET TimeZone;
+-- date keys written under another DateStyle: '01/02/2026' (1 February,
+-- DMY) cannot be told apart from 2 January, so the upgrade must not guess.
+CREATE TABLE public.up_days (d date PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_days', 'up-day-model', 'rev1', 'pipeline-v1') AS days_id \gset
+SET DateStyle = 'SQL, DMY';
+INSERT INTO public.up_days VALUES ('2026-02-01', 'feb');
+INSERT INTO public.up_days VALUES ('2026-01-02', 'jan');
+SELECT j.* FROM helix_ai.claim_job('up-day-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"feb"') AS publish_feb;
+ publish_feb 
+-------------
+ ok
+(1 row)
+
+RESET DateStyle;
+-- char(3)[] keys: read as bpchar[], not character(1)[], so nothing is cut.
+CREATE TABLE public.up_tags (tags char(3)[] PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_tags', 'up-tag-model', 'rev1', 'pipeline-v1') AS tags_id \gset
+INSERT INTO public.up_tags VALUES ('{abc,abd}');
+SELECT j.* FROM helix_ai.claim_job('up-tag-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"tags"') AS publish_tags;
+ publish_tags 
+--------------
+ ok
+(1 row)
+
+-- float8 keys written with extra_float_digits = 0: '0.333333333333333' is
+-- not the stored double, so the key no longer finds its row and the row
+-- is queued again rather than left without a value.
+CREATE TABLE public.up_ratios (r float8 PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_ratios', 'up-ratio-model', 'rev1', 'pipeline-v1') AS ratios_id \gset
+SET extra_float_digits = 0;
+INSERT INTO public.up_ratios VALUES (1.0 / 3);
+SELECT j.* FROM helix_ai.claim_job('up-ratio-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"third"') AS publish_third;
+ publish_third 
+---------------
+ ok
+(1 row)
+
+RESET extra_float_digits;
+-- State before the upgrade.
+SELECT s.table_name, dv.source_key, dv.status, dv.value
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+ORDER BY 1, 2;
+ table_name |            source_key            | status  |  value  
+------------+----------------------------------+---------+---------
+ up_days    | {"d": "01/02/2026"}              | ready   | "feb"
+ up_days    | {"d": "02/01/2026"}              | pending | 
+ up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": "2"}                      | pending | 
+ up_docs    | {"id": "3"}                      | deleted | 
+ up_docs    | {"id": 2}                        | pending | 
+ up_events  | {"ts": "2026-01-01 00:00:00+00"} | ready   | "a"
+ up_events  | {"ts": "2026-01-01 05:00:00+05"} | deleted | 
+ up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
+ up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
+ up_events  | {"ts": "2026-01-03 05:00:00+05"} | pending | 
+ up_ratios  | {"r": "0.333333333333333"}       | ready   | "third"
+ up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
+(13 rows)
+
+SELECT s.table_name, j.source_key
+FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
+WHERE j.completed_at IS NULL AND NOT j.dead_letter
+ORDER BY 1, 2;
+ table_name |            source_key            
+------------+----------------------------------
+ up_days    | {"d": "02/01/2026"}
+ up_docs    | {"id": "2"}
+ up_docs    | {"id": "3"}
+ up_docs    | {"id": 2}
+ up_events  | {"ts": "2026-01-02 05:00:00+05"}
+ up_events  | {"ts": "2026-01-03 05:00:00+05"}
+(6 rows)
+
+WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
+WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
+\set ON_ERROR_STOP 1
+SELECT helix_ai.version();
+ version 
+---------
+ 0.2.0
+(1 row)
+
+SELECT s.table_name, dv.source_key, dv.status, dv.value
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+ORDER BY 1, 2;
+ table_name |            source_key            | status  | value  
+------------+----------------------------------+---------+--------
+ up_days    | {"d": "2026-01-02"}              | pending | 
+ up_days    | {"d": "2026-02-01"}              | pending | 
+ up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": "2"}                      | pending | 
+ up_docs    | {"id": "3"}                      | deleted | 
+ up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
+ up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
+ up_events  | {"ts": "2026-01-03 00:00:00+00"} | stale   | "c"
+ up_ratios  | {"r": "0.333333333333333"}       | deleted | 
+ up_ratios  | {"r": "0.3333333333333333"}      | pending | 
+ up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
+(11 rows)
+
+SELECT s.table_name, j.source_key
+FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
+WHERE j.completed_at IS NULL AND NOT j.dead_letter
+ORDER BY 1, 2;
+ table_name |            source_key            
+------------+----------------------------------
+ up_days    | {"d": "2026-01-02"}
+ up_days    | {"d": "2026-02-01"}
+ up_docs    | {"id": "2"}
+ up_events  | {"ts": "2026-01-02 00:00:00+00"}
+ up_events  | {"ts": "2026-01-03 00:00:00+00"}
+ up_ratios  | {"r": "0.3333333333333333"}
+(6 rows)
+
+-- A worker in yet another time zone reads and publishes the migrated jobs.
+SET TimeZone = 'America/New_York';
+CREATE TEMP TABLE claimed AS SELECT * FROM helix_ai.claim_job('up-tz-model:rev1', 300);
+INSERT INTO claimed SELECT * FROM helix_ai.claim_job('up-tz-model:rev1', 300);
+SELECT helix_ai.get_job_input(job_id, lease_epoch) AS input FROM claimed ORDER BY source_key::text;
+                       input                       
+---------------------------------------------------
+ {"ts": "2026-01-02T00:00:00+00:00", "body": "b"}
+ {"ts": "2026-01-03T00:00:00+00:00", "body": "c2"}
+(2 rows)
+
+SELECT source_key, helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"new"') AS publish
+FROM claimed ORDER BY source_key::text;
+            source_key            | publish 
+----------------------------------+---------
+ {"ts": "2026-01-02 00:00:00+00"} | ok
+ {"ts": "2026-01-03 00:00:00+00"} | ok
+(2 rows)
+
+-- The views join on the canonical key from any session.
+SELECT ts, body, ai_status, ai_value FROM public.up_events_ai ORDER BY ts;
+           ts           | body | ai_status | ai_value 
+------------------------+------+-----------+----------
+ 2026-01-01 19:00:00-05 | b    | ready     | "new"
+ 2026-01-02 19:00:00-05 | c2   | ready     | "new"
+(2 rows)
+
+SELECT id, body, ai_status, ai_value FROM public.up_docs_ai ORDER BY id;
+ id | body | ai_status | ai_value 
+----+------+-----------+----------
+  1 | one  | ready     | "v1"
+  2 | two  | pending   | 
+(2 rows)
+
+RESET TimeZone;
+-- The views were replaced in place: still not extension members, still
+-- readable by PUBLIC.
+SELECT count(*) AS views_in_extension
+FROM pg_depend
+WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND classid = 'pg_class'::regclass
+  AND objid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass);
+ views_in_extension 
+--------------------
+                  0
+(1 row)
+
+SELECT relname, pg_get_userbyid(relowner) AS owner, has_table_privilege('public', oid, 'SELECT') AS public_can_select
+FROM pg_class WHERE oid IN ('public.up_docs_ai'::regclass, 'public.up_events_ai'::regclass) ORDER BY 1;
+   relname    |    owner    | public_can_select 
+--------------+-------------+-------------------
+ up_docs_ai   | helix_owner | t
+ up_events_ai | helix_owner | t
+(2 rows)
+

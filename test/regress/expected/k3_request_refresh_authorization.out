@@ -22,7 +22,7 @@ SET ROLE helix_worker;
 SET helix.tenant = 'refresh-auth-tenant';
 SELECT helix_ai.request_refresh(:k3_refresh_auth_source_id, jsonb_build_object('id', '1'));
 ERROR:  helix: insufficient privilege on source 17 to request a refresh
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 28 at RAISE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 23 at RAISE
 RESET ROLE;
 -- Positive control: an ordinary role that genuinely has SELECT on the
 -- table (the normal "application" shape helix_app plays in the Foundry

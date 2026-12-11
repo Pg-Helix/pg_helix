@@ -1,6 +1,6 @@
 -- pg_helix#17: the two internal key helpers are no longer executable by
 -- PUBLIC (0.1.0 missed them; every other internal function already was).
-SELECT has_function_privilege('public', 'helix_ai._source_key_expr(name[], name)', 'EXECUTE') AS public_can_run_source_key_expr,
+SELECT has_function_privilege('public', 'helix_ai._source_key_expr(oid, name[], name)', 'EXECUTE') AS public_can_run_source_key_expr,
        has_function_privilege('public', 'helix_ai._row_key_jsonb(name[], record)', 'EXECUTE') AS public_can_run_row_key_jsonb;
  public_can_run_source_key_expr | public_can_run_row_key_jsonb 
 --------------------------------+------------------------------

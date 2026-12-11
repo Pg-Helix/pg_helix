@@ -47,7 +47,7 @@ SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-v1:jobinput-rev') AS j \gset
 SELECT helix_ai.get_job_input(:'job_id', :lease_epoch);
 ERROR:  helix: input_too_large: source row for this job exceeds the 1 MiB bound
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 58 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 59 at RAISE
 RESET ROLE;
 -- Handoff-review finding #3 (2026-10-22): an UNCLAIMED job's lease_epoch
 -- is 0, the never-claimed default -- not an acquired lease, even though
