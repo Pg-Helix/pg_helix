@@ -67,6 +67,21 @@ SELECT j.* FROM helix_ai.claim_job('up-ratio-model:rev1', 300) AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"third"') AS publish_third;
 RESET extra_float_digits;
 
+-- A partitioned table: 0.1.0 refused every write to it, and did not
+-- guard TRUNCATE on its partitions.
+CREATE TABLE public.up_parts (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.up_parts_1 PARTITION OF public.up_parts FOR VALUES FROM (0) TO (100);
+SELECT helix_ai.register_source('public', 'up_parts', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_parts;
+-- One of its partitions registered as well, after it.
+SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_part_too;
+
+-- A partition registered on its own: in 0.1.0 the only way writes to a
+-- partitioned table were captured.
+CREATE TABLE public.up_old (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.up_old_1 PARTITION OF public.up_old FOR VALUES FROM (0) TO (100);
+SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_old;
+INSERT INTO public.up_old VALUES (1, 'x');
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
