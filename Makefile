@@ -1,11 +1,11 @@
 EXTENSION    = helix
-DATA         = sql/helix--0.1.0.sql sql/helix_post_install_ownership.sql
+DATA         = sql/helix--0.1.0.sql sql/helix--0.2.0.sql sql/helix--0.1.0--0.2.0.sql sql/helix_post_install_ownership.sql
 REGRESS_OPTS = --inputdir=test/regress
 REGRESS      = setup register_basic register_composite_key register_rejects_keyless register_requires_trigger_privilege tenant_isolation status_view identifier_injection \
                k3_capture_and_claim k3_publish_result_cas k3_tombstone k3_lease_expiry k3_worker_role_boundary \
                k3_generation_fence k3_dead_letter k3_claim_model_scope k3_get_job_input \
                k3_request_refresh_authorization \
-               k3_model_revision_identity capture_requires_tenant \
+               k3_model_revision_identity capture_requires_tenant internal_helpers_revoked \
                teardown
 
 PG_CONFIG ?= pg_config

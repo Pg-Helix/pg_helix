@@ -1,15 +1,15 @@
 {
    "name": "pg_helix",
    "abstract": "Keep AI-derived values (embeddings, labels) consistent with their source rows",
-   "version": "0.1.0",
+   "version": "0.2.0",
    "maintainer": "Damil Shahzad <DamilShahzad7@users.noreply.github.com>",
    "license": "postgresql",
    "release_status": "testing",
    "provides": {
       "helix": {
          "abstract": "Keep AI-derived values (embeddings, labels) consistent with their source rows",
-         "file": "sql/helix--0.1.0.sql",
-         "version": "0.1.0"
+         "file": "sql/helix--0.2.0.sql",
+         "version": "0.2.0"
       }
    },
    "prereqs": {
