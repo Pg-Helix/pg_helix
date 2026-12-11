@@ -29,7 +29,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
 ALTER TABLE public.k8_docs ENABLE TRIGGER helix_ai_capture;
 -- A trigger with helix's name that calls something else.
 CREATE FUNCTION public.k8_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -46,7 +46,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs calls another function
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
 DROP TRIGGER helix_ai_capture ON public.k8_docs;
 SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
  registered_again 
@@ -98,7 +98,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_pt_1 is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 119 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 123 at PERFORM
 ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
 CREATE TABLE public.k8_pt_2 PARTITION OF public.k8_pt FOR VALUES FROM (10) TO (20);
 SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_pt%';

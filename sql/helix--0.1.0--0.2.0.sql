@@ -516,6 +516,10 @@ DECLARE
     v_part        regclass;
     v_tracked     name[];
 BEGIN
+    IF p_dims IS NOT NULL AND p_dims <= 0 THEN
+        -- publish_result takes exactly dims numbers: none would ever fit.
+        RAISE EXCEPTION 'helix: p_dims must be positive, not %', p_dims;
+    END IF;
     v_tenant := helix_ai._tenant();
     IF v_tenant IS NULL THEN
         RAISE EXCEPTION 'helix: helix.tenant is not set for this session; register_source needs a tenant context';
@@ -1131,6 +1135,15 @@ BEGIN
         RETURN v_outcome;
     END IF;
 
+    -- An embedding binding (dims set) takes exactly dims numbers (0.2.0;
+    -- 0.1.0 stored anything as 'ready'). Raised, not returned: the job
+    -- stays leased, is retried, and is dead-lettered if it keeps failing.
+    IF v_source.dims IS NOT NULL
+       AND NOT coalesce(jsonb_typeof(p_value) = 'array' AND jsonb_array_length(p_value) = v_source.dims
+                        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p_value) AS e WHERE jsonb_typeof(e) <> 'number'), false) THEN
+        RAISE EXCEPTION 'helix: invalid_value: this binding takes a JSON array of % numbers', v_source.dims;
+    END IF;
+
     -- The sidecar row is locked and matches this job: store the value.
     UPDATE helix_ai.derived_value
     SET value = p_value, status = 'ready', generated_at = now()
@@ -1210,6 +1223,77 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai.purge_jobs(interval) FROM PUBLIC;
+
+-- backfill (0.2.0): queue existing rows of a registered table. A table's
+-- rows from before register_source have no sidecar row and no job (0.1.0
+-- queued nothing for them). Each call queues up to p_batch (1..100000)
+-- rows that have no sidecar row yet, in key order, and returns how many:
+-- call it until it returns 0. The same tenant and privilege checks as
+-- request_refresh. Rows written meanwhile are queued by the capture
+-- trigger and skipped here.
+CREATE FUNCTION helix_ai.backfill(p_source_id bigint, p_batch integer DEFAULT 1000)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_relid      oid;
+    v_generation bigint;
+    v_count      integer := 0;
+    r            record;
+    v_queued     jsonb[];
+BEGIN
+    PERFORM helix_ai._tenant();
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
+    IF v_source.id IS NULL THEN
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
+    IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
+        RAISE EXCEPTION 'helix: insufficient privilege on source % to backfill it', p_source_id;
+    END IF;
+    PERFORM helix_ai._key_types(v_relid, v_source.key_columns);
+
+    -- The keys already queued, read once: under derived_value's row-level
+    -- security a key lookup cannot use the index (jsonb = is not
+    -- leakproof), so probing it per table row would scan them all each time.
+    SELECT coalesce(array_agg(source_key), '{}') INTO v_queued
+    FROM helix_ai.derived_value WHERE source_id = v_source.id;
+
+    -- Rows in key order (the primary key index) whose key is not queued,
+    -- built with the same SQL key expression the <table>_ai view joins on
+    -- (the <> ALL is hashed); key and digest only for the rows returned.
+    -- ponytail: holds every queued key of the source in memory, and walks
+    -- past the rows already queued; resume from the last key if needed.
+    FOR r IN EXECUTE format(
+        'SELECT helix_ai._row_key_jsonb($1, x.r) AS k, %s AS d
+         FROM (SELECT t AS r FROM %I.%I AS t WHERE %s <> ALL ($2) ORDER BY %s LIMIT $3) AS x',
+        helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, '(x.r)'),
+        v_source.schema_name, v_source.table_name,
+        helix_ai._source_key_expr(v_relid, v_source.key_columns, 't'),
+        (SELECT string_agg(format('t.%I', c), ', ') FROM unnest(v_source.key_columns) AS c))
+        USING v_source.key_columns, v_queued, least(greatest(coalesce(p_batch, 1000), 1), 100000)
+    LOOP
+        -- A writer may have queued the row since the scan: skip it then.
+        INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
+        VALUES (v_source.id, v_source.tenant, r.k, 'pending', r.d)
+        ON CONFLICT (source_id, source_key) DO NOTHING
+        RETURNING generation INTO v_generation;
+        IF FOUND THEN
+            PERFORM helix_ai._enqueue(v_source, r.k, r.d, v_generation, false);
+            v_count := v_count + 1;
+        END IF;
+    END LOOP;
+    RETURN v_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.backfill(bigint, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer) TO PUBLIC;
 
 -- Data: re-encode every stored key and digest canonically. 0.1.0 built
 -- them in whatever session settings the writer happened to have, and
@@ -1476,6 +1560,7 @@ CREATE UNIQUE INDEX job_one_open_per_key ON helix_ai.job (source_id, source_key)
 DO $$
 DECLARE
     v_tenants text;
+    v_bad     text;
 BEGIN
     WITH added AS (
         INSERT INTO helix_ai.tenant_member (tenant, member)
@@ -1487,6 +1572,18 @@ BEGIN
     INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES (NULL, NULL, NULL);
     RAISE WARNING 'helix upgrade: every role that can execute claim_job may still work every job, as in 0.1.0'
         USING HINT = 'Grant your worker roles the tenants and models they serve (INSERT INTO helix_ai.worker_grant), then DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND tenant IS NULL AND target_model IS NULL.';
+    -- 0.2.0 refuses an embedding result that is not exactly dims numbers.
+    FOR v_bad IN
+        SELECT format('source %s (%I.%I, dims %s): %s', s.id, s.schema_name, s.table_name, s.dims, count(*)) AS line
+        FROM helix_ai.source s JOIN helix_ai.derived_value dv ON dv.source_id = s.id
+        WHERE s.dims IS NOT NULL AND dv.status = 'ready'
+          AND NOT coalesce(jsonb_typeof(dv.value) = 'array' AND jsonb_array_length(dv.value) = s.dims
+                           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dv.value) AS e WHERE jsonb_typeof(e) <> 'number'), false)
+        GROUP BY s.id ORDER BY s.id
+    LOOP
+        RAISE WARNING 'helix upgrade: % stored value(s) are not a JSON array of dims numbers; 0.2.0 refuses such results', v_bad
+            USING HINT = 'Make the worker publish an array of exactly dims numbers, or its jobs will be dead-lettered.';
+    END LOOP;
     IF v_tenants IS NOT NULL THEN
         RAISE WARNING 'helix upgrade: every role may still act for tenant(s) %, as in 0.1.0', v_tenants
             USING HINT = 'Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.';

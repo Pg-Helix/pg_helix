@@ -66,6 +66,7 @@ Functions in schema `helix_ai` in 0.1.0, plus the ones marked 0.2.0 (unreleased)
 |---|---|---|
 | `register_source(p_schema name, p_table name, p_model_id text, p_model_revision text, p_pipeline_version text, p_dims integer DEFAULT NULL, p_metric text DEFAULT NULL, p_columns name[] DEFAULT NULL)` | `bigint` (source id) | PUBLIC; needs TRIGGER on the table; `p_columns` is 0.2.0 (unreleased) |
 | `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
+| `backfill(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table; 0.2.0 (unreleased) |
 | `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
 | `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
 | `fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)` | `boolean` | granted roles (`helix_worker`); 0.2.0 (unreleased) |
@@ -78,6 +79,10 @@ Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...)
 `request_refresh` waits for an uncommitted change to the same row and then stores the row as committed. In `REPEATABLE READ` or `SERIALIZABLE` it raises a serialization failure (SQLSTATE `40001`) instead; retry the transaction. 0.2.0 (unreleased); in 0.1.0 it could store the row's older digest.
 
 `publish_outcome` is one of `ok`, `stale_lease`, `stale_source`, `model_mismatch`, `pipeline_mismatch`, `tombstoned` or `dead_lettered`. `p_target_model` is `<model_id>:<model_revision>`.
+
+Existing rows (0.2.0, unreleased): `register_source` queues nothing for rows already in the table. `backfill(source_id, batch)` queues up to `batch` of them (1 to 100000) that have no value or job yet, in key order, and returns how many; call it until it returns 0. Rows written meanwhile are queued by the capture trigger and skipped. Each call walks past the rows already queued again (an index probe each), so on a large table use a large batch. If an application table has row-level security, give `helix_owner` a policy that sees every row: `backfill`, `request_refresh` and `get_job_input` read the table as `helix_owner`, and rows hidden from it are skipped.
+
+Result validation (0.2.0, unreleased): for a registration with `p_dims`, `publish_result` raises `helix: invalid_value: ...` unless the value is a JSON array of exactly `p_dims` numbers. The job stays leased, so it is retried after its lease, and dead-lettered if it keeps failing. In 0.1.0 any value was stored as `ready`.
 
 Tracked columns (0.2.0, unreleased): `register_source(..., p_columns => '{body}')` makes the row's digest cover the key and those columns only. A change to any other column queues no job and leaves a `ready` value `ready`, and `get_job_input` returns the key and tracked columns only, so a worker never receives the rest (for example a column holding personal data). Without `p_columns` the whole row is used, as in 0.1.0. A repeat call must name the same columns.
 
