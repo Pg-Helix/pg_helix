@@ -120,6 +120,28 @@ SELECT helix_ai.register_source('public', 'up_old_1', 'up-old-model', 'rev1', 'p
 (1 row)
 
 INSERT INTO public.up_old VALUES (1, 'x');
+-- Duplicate open jobs (R5): 0.1.0 added one per write. Here also for a
+-- registration whose table was dropped, which the migration leaves as it is.
+UPDATE public.up_docs SET body = 'one v2' WHERE id = 1;
+UPDATE public.up_docs SET body = 'one v3' WHERE id = 1;
+CREATE TABLE public.up_gone (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_gone', 'up-gone-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_gone;
+ registered_gone 
+-----------------
+ t
+(1 row)
+
+INSERT INTO public.up_gone VALUES (1, 'a');
+UPDATE public.up_gone SET body = 'b';
+DROP TABLE public.up_gone CASCADE;
+-- A worker holds a lease across the upgrade.
+CREATE TABLE public.up_lease AS SELECT * FROM helix_ai.claim_job('up-day-model:rev1', 3600);
+SELECT count(*) AS leased FROM public.up_lease;
+ leased 
+--------
+      1
+(1 row)
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
@@ -128,7 +150,7 @@ ORDER BY 1, 2;
 ------------+----------------------------------+---------+---------
  up_days    | {"d": "01/02/2026"}              | ready   | "feb"
  up_days    | {"d": "02/01/2026"}              | pending | 
- up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": "1"}                      | pending | "v1"
  up_docs    | {"id": "2"}                      | pending | 
  up_docs    | {"id": "3"}                      | deleted | 
  up_docs    | {"id": 2}                        | pending | 
@@ -137,10 +159,11 @@ ORDER BY 1, 2;
  up_events  | {"ts": "2026-01-02 05:00:00+05"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | ready   | "c"
  up_events  | {"ts": "2026-01-03 05:00:00+05"} | pending | 
+ up_gone    | {"id": "1"}                      | pending | 
  up_old_1   | {"id": "1"}                      | pending | 
  up_ratios  | {"r": "0.333333333333333"}       | ready   | "third"
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(14 rows)
+(15 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -149,14 +172,19 @@ ORDER BY 1, 2;
  table_name |            source_key            
 ------------+----------------------------------
  up_days    | {"d": "02/01/2026"}
+ up_docs    | {"id": "1"}
+ up_docs    | {"id": "1"}
  up_docs    | {"id": "2"}
  up_docs    | {"id": "3"}
  up_docs    | {"id": 2}
  up_events  | {"ts": "2026-01-02 05:00:00+05"}
  up_events  | {"ts": "2026-01-03 05:00:00+05"}
+ up_gone    | {"id": "1"}
+ up_gone    | {"id": "1"}
  up_old_1   | {"id": "1"}
-(7 rows)
+(11 rows)
 
+WARNING:  helix upgrade: source 9 (public.up_gone) left as it is: the table no longer exists
 WARNING:  helix upgrade: source 3 (public.up_days): some stored values no longer match a row, so 2 row(s) with no stored value were queued
 WARNING:  helix upgrade: source 5 (public.up_ratios): some stored values no longer match a row, so 1 row(s) with no stored value were queued
 \set ON_ERROR_STOP 1
@@ -173,17 +201,18 @@ ORDER BY 1, 2;
 ------------+----------------------------------+---------+--------
  up_days    | {"d": "2026-01-02"}              | pending | 
  up_days    | {"d": "2026-02-01"}              | pending | 
- up_docs    | {"id": "1"}                      | ready   | "v1"
+ up_docs    | {"id": "1"}                      | pending | "v1"
  up_docs    | {"id": "2"}                      | pending | 
  up_docs    | {"id": "3"}                      | deleted | 
  up_events  | {"ts": "2026-01-01 00:00:00+00"} | deleted | 
  up_events  | {"ts": "2026-01-02 00:00:00+00"} | pending | 
  up_events  | {"ts": "2026-01-03 00:00:00+00"} | stale   | "c"
+ up_gone    | {"id": "1"}                      | pending | 
  up_old_1   | {"id": "1"}                      | pending | 
  up_ratios  | {"r": "0.333333333333333"}       | deleted | 
  up_ratios  | {"r": "0.3333333333333333"}      | pending | 
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(12 rows)
+(13 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -193,12 +222,14 @@ ORDER BY 1, 2;
 ------------+----------------------------------
  up_days    | {"d": "2026-01-02"}
  up_days    | {"d": "2026-02-01"}
+ up_docs    | {"id": "1"}
  up_docs    | {"id": "2"}
  up_events  | {"ts": "2026-01-02 00:00:00+00"}
  up_events  | {"ts": "2026-01-03 00:00:00+00"}
+ up_gone    | {"id": "1"}
  up_old_1   | {"id": "1"}
  up_ratios  | {"r": "0.3333333333333333"}
-(7 rows)
+(9 rows)
 
 -- A worker in yet another time zone reads and publishes the migrated jobs.
 SET TimeZone = 'America/New_York';
@@ -228,10 +259,10 @@ SELECT ts, body, ai_status, ai_value FROM public.up_events_ai ORDER BY ts;
 (2 rows)
 
 SELECT id, body, ai_status, ai_value FROM public.up_docs_ai ORDER BY id;
- id | body | ai_status | ai_value 
-----+------+-----------+----------
-  1 | one  | ready     | "v1"
-  2 | two  | pending   | 
+ id |  body  | ai_status | ai_value 
+----+--------+-----------+----------
+  1 | one v3 | pending   | "v1"
+  2 | two    | pending   | 
 (2 rows)
 
 RESET TimeZone;
@@ -312,3 +343,12 @@ SELECT outcome AS register_old_parent FROM old_parent;
 (1 row)
 
 RESET helix.tenant;
+-- The worker that held a lease across the upgrade: its job was closed as
+-- superseded, so it gets stale_source.
+SELECT helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"x"') AS leased_publish
+FROM public.up_lease;
+ leased_publish 
+----------------
+ stale_source
+(1 row)
+

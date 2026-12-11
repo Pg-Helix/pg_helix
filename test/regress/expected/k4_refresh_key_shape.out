@@ -6,7 +6,8 @@ CREATE TABLE public.k4_docs (id int PRIMARY KEY, body text);
 SET helix.tenant = 'k4-tenant';
 SELECT helix_ai.register_source('public', 'k4_docs', 'k4-key-model', 'rev1', 'pipeline-v1') AS k4_key_source_id \gset
 INSERT INTO public.k4_docs VALUES (1, 'x');
--- A numeric key refreshes the same row under the trigger's key.
+-- A numeric key refreshes the same row under the trigger's key (and gets
+-- the INSERT's open job back, not a second one).
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": 1}') IS NOT NULL AS refreshed;
  refreshed 
 -----------
@@ -19,10 +20,10 @@ SELECT source_key, status FROM helix_ai.derived_value WHERE source_id = :k4_key_
  {"id": "1"} | pending
 (1 row)
 
-SELECT DISTINCT source_key FROM helix_ai.job WHERE source_id = :k4_key_source_id;
- source_key  
--------------
- {"id": "1"}
+SELECT source_key, count(*) AS jobs FROM helix_ai.job WHERE source_id = :k4_key_source_id GROUP BY 1;
+ source_key  | jobs 
+-------------+------
+ {"id": "1"} |    1
 (1 row)
 
 -- Keys of the wrong shape are rejected.
@@ -30,39 +31,33 @@ SELECT helix_ai.request_refresh(:k4_key_source_id, '[1]');
 ERROR:  helix: source key [1] must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 4 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 37 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 36 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": 1, "extra": 2}');
 ERROR:  helix: source key {"id": 1, "extra": 2} must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 37 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 36 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"ID": 1}');
 ERROR:  helix: source key {"ID": 1} must be a JSON object with exactly the key columns {id}
 CONTEXT:  PL/pgSQL function helix_ai._check_key(name[],jsonb) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_key(v_source.key_columns, p_source_key)"
-PL/pgSQL function request_refresh(bigint,jsonb) line 37 at PERFORM
+PL/pgSQL function request_refresh(bigint,jsonb) line 36 at PERFORM
 SELECT helix_ai.request_refresh(:k4_key_source_id, '{"id": "one"}');
 ERROR:  invalid input syntax for type integer: "one"
 LINE 1: ...w_key_jsonb($1, t) FROM public.k4_docs AS t WHERE id = 'one'
                                                                   ^
 QUERY:  SELECT helix_ai._row_digest(t), helix_ai._row_key_jsonb($1, t) FROM public.k4_docs AS t WHERE id = 'one'
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 45 at EXECUTE
--- After a DELETE, neither job (the INSERT's, the refresh's) can publish.
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 44 at EXECUTE
+-- A worker holding the row's job cannot publish after a DELETE.
+SET ROLE helix_worker;
+SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset
+RESET ROLE;
 DELETE FROM public.k4_docs;
 SET ROLE helix_worker;
-SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset first_
-SELECT j.* FROM helix_ai.claim_job('k4-key-model:rev1', 300) AS j \gset second_
-SELECT :'first_job_id' <> :'second_job_id' AS two_different_jobs;
- two_different_jobs 
---------------------
- t
-(1 row)
-
-SELECT helix_ai.publish_result(:'first_job_id', :first_lease_epoch, :'first_source_digest', :'first_target_model', :'first_pipeline_version', '"late"') AS first_outcome,
-       helix_ai.publish_result(:'second_job_id', :second_lease_epoch, :'second_source_digest', :'second_target_model', :'second_pipeline_version', '"late"') AS second_outcome;
- first_outcome | second_outcome 
----------------+----------------
- tombstoned    | tombstoned
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"late"') AS outcome;
+  outcome   
+------------
+ tombstoned
 (1 row)
 
 RESET ROLE;
@@ -96,7 +91,7 @@ SELECT helix_ai.register_source('public', 'k4_codes', 'k4-key-model', 'rev1', 'p
 INSERT INTO public.k4_codes VALUES ('abc');
 SELECT helix_ai.request_refresh(:k4_codes_source_id, '{"code": "abcdef"}');
 ERROR:  helix: no row matching {"code": "abcdef"} in public.k4_codes
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 60 at RAISE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 59 at RAISE
 -- A domain-typed key: lookups use the base type, so the domain's CHECK
 -- (which could call any function) never runs inside helix's functions.
 CREATE DOMAIN public.k4_positive AS int CHECK (VALUE > 0);
@@ -105,7 +100,7 @@ SELECT helix_ai.register_source('public', 'k4_dom', 'k4-key-model', 'rev1', 'pip
 INSERT INTO public.k4_dom VALUES (1);
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": -1}');
 ERROR:  helix: no row matching {"id": -1} in public.k4_dom
-CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 60 at RAISE
+CONTEXT:  PL/pgSQL function request_refresh(bigint,jsonb) line 59 at RAISE
 SELECT helix_ai.request_refresh(:k4_dom_source_id, '{"id": 1}') IS NOT NULL AS refreshed;
  refreshed 
 -----------
