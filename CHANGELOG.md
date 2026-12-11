@@ -4,7 +4,7 @@
 
 ### Added
 
-- Upgrade path from 0.1.0: `ALTER EXTENSION helix UPDATE TO '0.2.0'`. CI checks that an upgraded install has exactly the same functions, tables, indexes, policies and privileges as a fresh 0.2.0 install.
+- Upgrade path from 0.1.0: run `ALTER EXTENSION helix UPDATE TO '0.2.0'` as a superuser, then run the post-install ownership script again. CI checks that an install upgraded this way matches a fresh 0.2.0 install in every catalog entry it lists (`ci/catalog.sql`: functions, tables, columns, views, indexes, constraints, policies, enum labels, owners, privileges and `pg_init_privs`).
 
 ### Fixed
 

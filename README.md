@@ -6,7 +6,7 @@ A worker that stores embeddings in Postgres typically reads a row, calls a model
 
 ## Status
 
-- Version 0.1.0, release status: testing.
+- Version 0.1.0, release status: testing. `main` is working towards 0.2.0 (unreleased, see [CHANGELOG.md](CHANGELOG.md)); `CREATE EXTENSION helix` from `main` installs 0.2.0.
 - One maintainer.
 - Tested in CI on PostgreSQL 16, 17 and 18. No other versions are claimed.
 
@@ -55,7 +55,7 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 
 ## API
 
-Functions in schema `helix_ai` in 0.1.0, with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
+Functions in schema `helix_ai` in 0.1.0 (unchanged so far in 0.2.0), with the signatures `\df helix_ai.*` shows (its `DEFAULT NULL::integer` and `DEFAULT NULL::text` are written `DEFAULT NULL` here):
 
 | Function | Returns | Who can call |
 |---|---|---|
