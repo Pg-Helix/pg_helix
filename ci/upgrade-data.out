@@ -152,6 +152,23 @@ SELECT helix_ai.register_source('public', 'up_off', 'up-model', 'rev1', 'pipelin
 (1 row)
 
 ALTER TABLE public.up_off DISABLE TRIGGER helix_ai_capture;
+-- An embedding binding whose worker stored something that is not a vector:
+-- 0.2.0 refuses such results, so the upgrade warns.
+CREATE TABLE public.up_vec (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_vec', 'up-vec-model', 'rev1', 'pipeline-v1', 2) IS NOT NULL AS registered_vec;
+ registered_vec 
+----------------
+ t
+(1 row)
+
+INSERT INTO public.up_vec VALUES (1);
+SELECT j.* FROM helix_ai.claim_job('up-vec-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"x"') AS publish_not_a_vector;
+ publish_not_a_vector 
+----------------------
+ ok
+(1 row)
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
@@ -173,7 +190,8 @@ ORDER BY 1, 2;
  up_old_1   | {"id": "1"}                      | pending | 
  up_ratios  | {"r": "0.333333333333333"}       | ready   | "third"
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(15 rows)
+ up_vec     | {"id": "1"}                      | ready   | "x"
+(16 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id
@@ -201,6 +219,8 @@ WARNING:  helix upgrade: source 10 (public.up_off): helix: trigger helix_ai_capt
 HINT:  Enable or drop that trigger, then call register_source again; SELECT * FROM helix_ai.check_install() lists it.
 WARNING:  helix upgrade: every role that can execute claim_job may still work every job, as in 0.1.0
 HINT:  Grant your worker roles the tenants and models they serve (INSERT INTO helix_ai.worker_grant), then DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND tenant IS NULL AND target_model IS NULL.
+WARNING:  helix upgrade: source 11 (public.up_vec, dims 2): 1 stored value(s) are not a JSON array of dims numbers; 0.2.0 refuses such results
+HINT:  Make the worker publish an array of exactly dims numbers, or its jobs will be dead-lettered.
 WARNING:  helix upgrade: every role may still act for tenant(s) 'up', as in 0.1.0
 HINT:  Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELETE FROM helix_ai.tenant_member WHERE member IS NULL.
 \set ON_ERROR_STOP 1
@@ -228,7 +248,8 @@ ORDER BY 1, 2;
  up_ratios  | {"r": "0.333333333333333"}       | deleted | 
  up_ratios  | {"r": "0.3333333333333333"}      | pending | 
  up_tags    | {"tags": "{abc,abd}"}            | ready   | "tags"
-(13 rows)
+ up_vec     | {"id": "1"}                      | ready   | "x"
+(14 rows)
 
 SELECT s.table_name, j.source_key
 FROM helix_ai.job j JOIN helix_ai.source s ON s.id = j.source_id

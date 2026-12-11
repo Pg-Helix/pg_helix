@@ -11,7 +11,7 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 -- A partition cannot be registered on its own.
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k4_pt_1 is a partition; register its partitioned table instead
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 40 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 44 at RAISE
 -- A role that may not register it (here not even a tenant member) learns
 -- nothing about the table.
 SET ROLE helix_worker;
@@ -19,7 +19,7 @@ SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'p
 ERROR:  helix: role helix_worker is not a member of tenant 'k4-tenant'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 11 at assignment
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 15 at assignment
 RESET ROLE;
 -- A row in the reordered partition: the worker gets its input (the digest
 -- is of the row as the parent returns it) and publishes it.

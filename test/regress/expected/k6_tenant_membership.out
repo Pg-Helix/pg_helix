@@ -23,7 +23,7 @@ SELECT helix_ai.register_source('public', 'k6_a_docs', 'k6-model', 'rev1', 'pipe
 ERROR:  helix: role k6_app is not a member of tenant 'k6-b'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 11 at assignment
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 15 at assignment
 SELECT helix_ai.request_refresh(:k6_b_source_id, '{"id": 1}');
 ERROR:  helix: role k6_app is not a member of tenant 'k6-b'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
@@ -86,7 +86,7 @@ INSERT INTO public.k6_a_admin VALUES (1);
 SET ROLE k6_app;
 SELECT helix_ai.register_source('public', 'k6_a_admin', 'k6-model', 'rev2', 'pipeline-v1');
 ERROR:  helix: insufficient privilege on public.k6_a_admin to register it (TRIGGER privilege required)
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 32 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 36 at RAISE
 SELECT set_config('k6.admin_source_id', :'k6_admin_source_id', false) IS NOT NULL AS noted;
  noted 
 -------
@@ -137,7 +137,7 @@ SELECT helix_ai.register_source('public', 'k6_none', 'k6-model', 'rev1', 'pipeli
 ERROR:  helix: role postgres is not a member of tenant 'k6-nobody'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 11 at assignment
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 15 at assignment
 -- A NULL member lets every role act for a tenant (what the 0.1.0 upgrade
 -- keeps); a role that does not exist is refused when added.
 INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k6-nobody', NULL);

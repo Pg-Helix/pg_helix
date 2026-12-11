@@ -102,6 +102,14 @@ CREATE TABLE public.up_off (id int PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'up_off', 'up-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_off;
 ALTER TABLE public.up_off DISABLE TRIGGER helix_ai_capture;
 
+-- An embedding binding whose worker stored something that is not a vector:
+-- 0.2.0 refuses such results, so the upgrade warns.
+CREATE TABLE public.up_vec (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'up_vec', 'up-vec-model', 'rev1', 'pipeline-v1', 2) IS NOT NULL AS registered_vec;
+INSERT INTO public.up_vec VALUES (1);
+SELECT j.* FROM helix_ai.claim_job('up-vec-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"x"') AS publish_not_a_vector;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
