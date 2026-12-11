@@ -72,6 +72,14 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+-- The worker reads the row it is to process (it has no access to the
+-- table itself).
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+           input            
+----------------------------
+ {"id": 1, "body": "hello"}
+(1 row)
+
 RESET ROLE;
 RESET
 -- Meanwhile the row changes.
@@ -98,6 +106,12 @@ SELECT id, body, ai_status, ai_value FROM public.docs_ai;
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+               input               
+-----------------------------------
+ {"id": 1, "body": "hello, world"}
+(1 row)
+
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '[0.4, 0.5, 0.6]') AS publish;
  publish 
 ---------
@@ -118,6 +132,12 @@ UPDATE 1
 SET ROLE helix_worker;
 SET
 SELECT j.* FROM helix_ai.claim_job('embed-demo:rev1', 300) AS j \gset
+SELECT helix_ai.get_job_input(:'job_id', :lease_epoch) AS input;
+            input             
+------------------------------
+ {"id": 1, "body": "goodbye"}
+(1 row)
+
 RESET ROLE;
 RESET
 DELETE FROM public.docs WHERE id = 1;

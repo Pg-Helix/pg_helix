@@ -12,7 +12,8 @@ A worker that stores embeddings in Postgres typically reads a row, calls a model
 
 ## What it is not
 
-- It ships no worker and calls no models. You run the worker. The worker protocol is three functions: `claim_job`, `get_job_input` and `publish_result`.
+- It calls no models. You run the worker; `examples/worker.py` is a reference one with a stand-in model. The worker protocol is `claim_job`, `get_job_input` and `publish_result` (plus `fail_job`).
+- No pgvector integration, model migration tooling or queue dashboards yet.
 - No support for managed PostgreSQL services is claimed. Installing needs a superuser for `CREATE EXTENSION`, followed by a post-install ownership script.
 
 ## Install from source
@@ -58,6 +59,38 @@ The script installs the extension ([`examples/setup.sql`](examples/setup.sql)), 
 - **Tenant membership (0.2.0, unreleased):** `helix.tenant` only names a tenant; any session can set it. A role may register, refresh, write a registered table, or read `helix_ai` rows for a tenant only if `helix_ai.tenant_member` has a row for that tenant whose `member` is a role whose privileges it has (`pg_has_role(..., 'USAGE')`), or NULL (every role). Otherwise registering, refreshing and writing fail with `role ... is not a member of tenant ...`, and reads return no rows. The role checked is the session's (its login role, or the role it `SET ROLE` to), as in helix's privilege checks, not the owner of a `SECURITY DEFINER` function the session calls. `member` is a `regrole`: renaming a role keeps its rows, and a role dropped and created again under the same name gets none. The extension owner or a superuser manages the table: `INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('acme', 'acme_app');` and `GRANT acme_app TO <login role>`. A superuser has every role's privileges, but a tenant still needs a row. Membership adds no table privileges. Upgrading from 0.1.0 adds a NULL member for each tenant that has registrations (with a `WARNING`), so nothing stops working; replace it with your roles. In 0.1.0 any role could act for any tenant by setting `helix.tenant`.
 - **Partitioned tables:** register the partitioned table, not its partitions (registering a partition fails). Writes to any partition are captured, and `TRUNCATE` is refused on the table and on every partition; partitions created or attached later are guarded as they are added (0.2.0). Rows already in a table when you attach it are not queued: attaching prints a `WARNING`, then call `backfill`, which also brings back values that were marked `deleted` when the table was detached. Detaching or dropping a partition takes its rows out without a row trigger firing, so helix then marks their values `deleted` and closes their jobs (one pass over the table's values); a detached table may be truncated again. A partition registered on its own in 0.1.0 keeps working, and its parent cannot also be registered. 0.2.0 (unreleased); in 0.1.0 every write to a registered partitioned table failed with `change not captured`.
 - **Workers:** `get_job_input`, `publish_result`, and `claim_job` when it dead-letters a job, set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call in its own transaction (autocommit does this).
+
+## Guarantees and limits (0.2.0, unreleased)
+
+Each guarantee names the test that checks it on PostgreSQL 16, 17 and 18 (`test/regress/sql/<name>.sql`, `test/concurrency/` scenarios, or `ci/` scripts).
+
+- **Every change to a registered table is captured in the same transaction, or the write fails.** A write whose session names no tenant, or a tenant its role is not a member of, is refused rather than lost. `k3_capture_and_claim`, `capture_requires_tenant`, `k6_tenant_membership`.
+- **A row has one identity**, whatever the session's settings or the key's JSON form. `k4_canonical_key_timezone`, `k4_refresh_key_shape`, `k4_digest_settings`.
+- **A result is stored as `ready` only for the row's current content, model and pipeline.** A result for an older version, or for a deleted (even deleted and reinserted) row, is refused. `k3_publish_result_cas`, `k3_tombstone`, `k3_generation_fence`, concurrency "competing publish_result".
+- **One worker at a time holds a job.** A worker whose lease expired cannot publish. Concurrency "competing claim_job", `k3_lease_expiry`.
+- **A row key has at most one open job.** A superseded, refused or deleted row's job is never claimed again, and a job that runs out of attempts is dead-lettered. `k5_job_lifecycle`, `k3_dead_letter`.
+- **`request_refresh` never stores an older digest**, and never revives a deleted key. Concurrency "request_refresh vs concurrent UPDATE / DELETE", "request_refresh in REPEATABLE READ".
+- **A write and a worker never deadlock** on the same row. Concurrency "publish_result vs a concurrent write", "claim_job dead-lettering vs a concurrent write".
+- **Tenants are separate.** Setting `helix.tenant` proves nothing: a role must be a member to register, refresh, write or read a tenant's rows. `k6_tenant_membership`, `tenant_isolation`.
+- **A worker sees only what it is granted.** It sees jobs of its granted tenants and models, and only the key and tracked columns. `k7_scoped_workers`, `k3_worker_role_boundary`, `k3_get_job_input`.
+- **Partitioned tables are captured** whichever partition a row is in. Rows that leave through a detached or dropped partition are marked `deleted`. `k4_partitioned`, `k10_ddl_guard`.
+- **Schema changes that would break capture are refused.** `k10_ddl_guard`.
+- **Existing rows can be queued, and malformed embedding results are refused.** `k9_backfill_and_values`.
+- **A misconfigured install is refused or reported.** `k8_check_install`, `ci/install-check.sh`.
+- **Dump and restore keep everything.** `ci/install-check.sh`.
+- **Upgrading from 0.1.0 gives the same catalog as a fresh install, and repairs 0.1.0's data.** `ci/upgrade-check.sh`.
+- **Keyed lookups use an index under row-level security.** `k11_key_index`.
+- **The quickstart and the reference worker work end to end.** `examples/quickstart.out`, the CI worker step.
+
+Limits:
+
+- A table is registered by one tenant. `<table>_ai` shows the first registration of it.
+- Superusers and `BYPASSRLS` roles bypass row-level security. Dump and restore as a superuser, then run the post-install ownership script again.
+- If an application table has row-level security, `helix_owner` needs a policy that sees every row.
+- `backfill` walks past the rows already queued on each call. On a large table, use a large batch.
+- A key column's type can change once `<table>_ai` is dropped. Don't drop it.
+- Delete a role's rows from `tenant_member` and `worker_grant` before dropping the role.
+- No performance benchmarks beyond the index check and the timings stated in [CHANGELOG.md](CHANGELOG.md).
 
 ## API
 

@@ -43,6 +43,14 @@
 - `helix_ai._source_key_expr` and `helix_ai._row_key_jsonb` are no longer executable by PUBLIC ([#17](https://github.com/Pg-Helix/pg_helix/issues/17)).
 - CI now fails when an example's `psql` run fails. It previously compared only standard output, so an error could go unnoticed.
 
+### Known limitations
+
+- One tenant per registered table, and `<table>_ai` shows the first registration of it.
+- A key column's type can still change if `<table>_ai` is dropped first.
+- `backfill` re-walks the rows it already queued on each call.
+- `tenant_member` and `worker_grant` rows of a dropped role stay until deleted by hand.
+- No pgvector integration, model migration tooling, queue dashboards or managed-PostgreSQL support yet.
+
 ### Upgrade notes (from 0.1.0)
 
 - Run the upgrade while nothing writes to registered tables. It takes `SHARE` locks on every registered table (waiting for writes already in flight), then `EXCLUSIVE` locks on helix's own tables, until it commits. An application transaction that holds locks in another order can make it fail with a deadlock; run it again.
