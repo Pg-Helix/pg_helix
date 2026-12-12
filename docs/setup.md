@@ -1,0 +1,165 @@
+# Setup
+
+[`examples/setup.sql`](../examples/setup.sql) is the full sequence for one database. This page explains each part.
+
+## Install from source
+
+You need `git`, `make` and the PostgreSQL 16+ server development files (`pg_config`).
+
+```sh
+git clone https://github.com/Pg-Helix/pg_helix.git
+cd pg_helix
+make install    # may need sudo
+```
+
+If installing the server development package upgraded a running PostgreSQL server, restart the server before `CREATE EXTENSION`.
+
+## Quickstart without Docker
+
+From the repository root, as a superuser, on a scratch database:
+
+```sh
+createdb helix_quickstart
+psql -X -v ON_ERROR_STOP=1 -d helix_quickstart -f examples/quickstart.sql
+```
+
+The script runs `setup.sql`, registers a table, and takes a worker through three cases:
+
+- a late result rejected after the row changed;
+- a successful publish;
+- a result rejected after the row was deleted.
+
+Compare your output with [`examples/quickstart.out`](../examples/quickstart.out).
+
+`setup.sql` creates the roles `helix_owner`, `helix_worker` and `helix_app` if they don't exist. Roles belong to the whole cluster, not to one database. In the scratch database, it also grants `CREATE` on schema `public` to `helix_owner`. It also runs `ALTER DEFAULT PRIVILEGES`, so `helix_owner` can read tables that your role creates there later.
+
+To run the reference worker against that database:
+
+```sh
+python3 examples/worker.py --dsn "dbname=helix_quickstart" --model embed-demo:rev1 --dims 3 --role helix_worker
+```
+
+[`examples/worker.py`](../examples/worker.py) needs Python and psycopg 3. It claims a job, reads its input, runs the model and publishes, one call per transaction. It handles every outcome, and if the model fails it gives the lease back with `fail_job`. With `--once` it exits when no job is left. Its model is a deterministic stand-in: put your model call in `run_model`.
+
+## Roles
+
+- **`helix_owner`** must be `NOLOGIN NOSUPERUSER NOBYPASSRLS`. It owns everything in `helix_ai` after the post-install step, so row-level security applies inside the extension's own functions. It needs:
+  - `USAGE, CREATE` on each schema whose tables you register, for the `<table>_ai` views;
+  - `SELECT, TRIGGER` on those tables.
+
+  `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`.
+- **`helix_worker`** is the role your worker connects as. It needs:
+  - `USAGE` on schema `helix_ai`;
+  - `EXECUTE` on `claim_job`, `get_job_input`, `publish_result` and `fail_job`;
+  - a row in `helix_ai.worker_grant` (see [Worker grants](#worker-grants)).
+
+  It needs no access to your tables.
+- **Application roles** must be members of a tenant (see [Tenants](#tenants)). They also need:
+  - `USAGE` on schema `helix_ai`, to call its functions;
+  - `SELECT` on `helix_ai.derived_value`, to read `<table>_ai`, which runs with the reader's privileges;
+  - `SELECT` on `helix_ai.source` and `helix_ai.status`, if they read them.
+
+  `setup.sql` grants these to `helix_app`.
+
+## Post-install step
+
+After `CREATE EXTENSION helix`, run the ownership script in the same database. `make install` puts it next to the extension:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d yourdb -f "$(pg_config --sharedir)/extension/helix_post_install_ownership.sql"
+```
+
+The script refuses a `helix_owner` that is a superuser or has `BYPASSRLS`, because row-level security would not apply to it.
+
+`SELECT * FROM helix_ai.check_install();` lists what is wrong with an install. Run it as a superuser or as `helix_owner`. It reports:
+
+- the owner's flags;
+- `helix_ai` objects owned by another role;
+- internal functions executable by `PUBLIC`;
+- registered tables that are gone, or whose `helix_ai_capture` or `helix_ai_no_truncate` trigger is missing, disabled or calls another function.
+
+## Tenants
+
+Every session that registers tables or writes to registered tables must set the tenant that registered the table: `SET helix.tenant = '...'`. Without it, a write to a registered table fails with `change not captured; set helix.tenant to the registering tenant`, and the change is not made. `TRUNCATE` on a registered table fails too: use `DELETE`.
+
+Setting `helix.tenant` only names a tenant: any session can set it. Before a role can act for a tenant, `helix_ai.tenant_member` needs a row for that tenant whose `member` is either:
+
+- a role whose privileges the session has (`pg_has_role(..., 'USAGE')`), or
+- NULL, which admits every role.
+
+Acting for a tenant means registering, refreshing, writing a registered table, or reading `helix_ai` rows.
+
+Without such a row, registering, refreshing and writing fail with `role ... is not a member of tenant ...`, and reads return no rows. The role checked is the session's role: its login role, or the role it switched to with `SET ROLE`. It is never the owner of a `SECURITY DEFINER` function the session calls.
+
+The extension owner or a superuser manages the table:
+
+```sql
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('acme', 'acme_app');
+GRANT acme_app TO acme_login;
+```
+
+A superuser has every role's privileges, but its tenant still needs a row. Membership grants no table privileges. `member` is a `regrole`: renaming a role keeps its rows, and a role that is dropped and created again under the same name gets none. Delete a role's rows before `DROP ROLE`.
+
+Each table is registered by one tenant. If a second tenant tries to register it, it gets an error.
+
+## Worker grants
+
+`claim_job` returns only the jobs that `helix_ai.worker_grant (member, tenant, target_model)` grants to the calling role. A row matches when each of its columns is NULL or equal. The role is checked the same way as for tenant membership.
+
+```sql
+INSERT INTO helix_ai.worker_grant VALUES ('acme_worker', 'acme', 'embed:rev1');
+```
+
+For a job the caller is not granted:
+
+- `get_job_input` and `publish_result` raise `helix: not_granted: ...` before any other check;
+- `fail_job` returns false.
+
+As with `tenant_member`, delete a role's rows before `DROP ROLE`.
+
+`get_job_input`, `publish_result`, and `claim_job` when it dead-letters a job, set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call its own transaction. Autocommit does this.
+
+## Partitioned tables
+
+Register the partitioned table, not its partitions: registering a partition fails.
+
+- Writes to any partition are captured.
+- `TRUNCATE` is refused on the table and on every partition, including partitions created or attached later.
+- Rows already in a table when you attach it are not queued. Attaching prints a `WARNING`: then call `backfill`.
+- Detaching or dropping a partition removes its rows without firing a row trigger. helix then marks their values `deleted` and closes their jobs. A detached table may be truncated again. If you attach it again, `backfill` brings those values back.
+
+A partition registered on its own in 0.1.0 keeps working, and its parent cannot also be registered.
+
+## Schema changes
+
+While a table is registered, an event trigger refuses these changes:
+
+- changing or dropping its primary key;
+- renaming a key column;
+- renaming or dropping a tracked column;
+- renaming the table, moving it to another schema, or renaming its schema;
+- disabling or dropping helix's triggers.
+
+A key column's type cannot change while `<table>_ai` uses it.
+
+Other changes, such as adding a column, work as usual. Dropping a registered table removes its registrations, values and jobs.
+
+## Backup and restore
+
+`pg_dump` includes helix's registrations, values, jobs, tenant members and worker grants.
+
+1. Dump and restore as a superuser. Row-level security hides rows from anyone else, so a non-superuser's `pg_dump` fails on helix's tables. `--exclude-table-data='helix_ai.*'` skips them.
+2. Restore the roles first, with `pg_dumpall --globals-only`. `tenant_member` and `worker_grant` name roles, and if a role is missing, that table's whole restore fails.
+3. After `pg_restore`, run the post-install ownership script again. `pg_dump` does not record who owns an extension's objects. Until you run the script, `check_install()` reports this.
+
+CI checks the whole round trip in [`ci/install-check.sh`](../ci/install-check.sh).
+
+## Upgrading from 0.1.0
+
+```sql
+ALTER EXTENSION helix UPDATE TO '0.2.0';
+```
+
+Run it as a superuser while nothing writes to registered tables. Then run the post-install ownership script again.
+
+The upgrade re-encodes stored keys and repairs 0.1.0's data. It also adds a NULL tenant member for each tenant that has registrations, and a worker grant for every role, tenant and model, so nothing stops working. It prints a `WARNING` for each of these: replace them with your own roles. Details are in the [upgrade notes](../CHANGELOG.md#upgrade-notes-from-010).

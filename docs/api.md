@@ -1,0 +1,82 @@
+# API
+
+All functions are in schema `helix_ai`. Defaults are shortened from what `\df helix_ai.*` shows: for example, `DEFAULT NULL::integer` is written `DEFAULT NULL`.
+
+| Function | Returns | Who can call |
+|---|---|---|
+| `register_source(p_schema name, p_table name, p_model_id text, p_model_revision text, p_pipeline_version text, p_dims integer DEFAULT NULL, p_metric text DEFAULT NULL, p_columns name[] DEFAULT NULL)` | `bigint` (source id) | PUBLIC; needs TRIGGER on the table |
+| `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
+| `backfill(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table |
+| `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
+| `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
+| `fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)` | `boolean` | granted roles (`helix_worker`) |
+| `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
+| `purge_jobs(p_older_than interval DEFAULT '7 days')` | `bigint` (jobs deleted) | owner only (no grant) |
+| `check_install()` | `TABLE (problem text)` | owner and superusers (no grant) |
+| `version()` | `text` | PUBLIC |
+
+`register_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
+
+Views:
+
+- `<schema>.<table>_ai`: the table plus `ai_value`, `ai_status` and `ai_generated_at`.
+- `helix_ai.status`.
+
+## Registering a table
+
+`register_source` installs a capture trigger and a `TRUNCATE` guard on the table and creates the `<table>_ai` view. Each source registration is one model and pipeline on one table. A repeat call with the same arguments returns the same id. `p_target_model` in `claim_job` is `<model_id>:<model_revision>`.
+
+**Tracked columns.** `p_columns => '{body}'` makes the row's digest cover the key and those columns only. A change to any other column queues no job and leaves a `ready` value `ready`. `get_job_input` then returns only the key and the tracked columns, so a worker never receives the rest of the row, such as a column holding personal data. Without `p_columns` the whole row is used. A repeat call must name the same columns.
+
+**Existing rows.** `register_source` queues nothing for rows already in the table. `backfill(source_id, batch)` queues up to `batch` of them (1 to 100000), in key order, and returns how many it queued. It queues a row if:
+
+- the row has no value yet, or
+- its value was marked `deleted` while the row was away, for example in a detached partition that was attached again.
+
+Call `backfill` until it returns 0. Rows written meanwhile are queued by the capture trigger and skipped. Each call walks past the rows already queued again, one index probe each, so on a large table use a large batch.
+
+## Keys
+
+Keys and digests are built under fixed settings (`TimeZone` UTC, ISO dates, ...), so they do not depend on the session. `get_job_input` returns timestamps in UTC.
+
+`request_refresh` takes `p_source_key` as a JSON object with exactly the table's primary-key columns, for example `{"id": 1}`. The values find the row the way a `WHERE` clause would, in the caller's own settings. The key stored for the refresh is then built from the row it found, so `{"id": 1}` and `{"id": "1"}` refresh the same row under one key. A key whose row was deleted is refused.
+
+`request_refresh` waits for an uncommitted change to the same row and then stores the committed row. In `REPEATABLE READ` or `SERIALIZABLE` it raises a serialization failure (SQLSTATE `40001`) instead: retry the transaction.
+
+## Jobs
+
+A row key has at most one open job.
+
+- **A row changes.** Its open job closes and a new one is queued. If the open job is already for the same content, model and pipeline, it is kept.
+- **`request_refresh`.** If no worker has claimed the open job yet, `request_refresh` returns it. Otherwise it replaces the job with a fresh one.
+- **The worker's job was closed.** If the job closed because its row changed, the worker gets `stale_source` from `get_job_input` and `publish_result`. If the row was deleted, it gets `tombstoned`.
+- **`publish_result` refuses a result.** The job is closed and not claimed again. Calling `publish_result` again for it gives the same outcome. If the row still needs a value, it gets a new job for its current content and for the registration's current model and pipeline.
+- **The lease expires.** A worker whose lease has expired can no longer read the input, publish or call `fail_job`.
+- **`fail_job`.** It records the worker's error, ends the lease, and makes the job claimable again after `p_retry_after_seconds` (0 to 86400). It returns false if the caller does not hold the lease.
+- **Attempts run out.** `claim_job` dead-letters a job once its attempts exceed `p_max_attempts`, clamped to 1 to 100. `p_lease_seconds` is clamped to 1 to 3600.
+- **Cleanup.** `purge_jobs` deletes jobs that were closed (published, superseded, refused or dead-lettered) longer ago than `p_older_than`. Schedule it yourself.
+
+`job.closed_reason` records why a job closed: `done`, `superseded`, `tombstoned`, `dead_lettered`, or the outcome `publish_result` refused it with. `job.last_error` holds the error the worker last reported with `fail_job`.
+
+## Results
+
+`publish_result` returns a `publish_outcome`:
+
+| Outcome | Meaning |
+|---|---|
+| `ok` | stored as `ready` |
+| `stale_lease` | the caller's lease expired or another worker holds the job |
+| `stale_source` | the row changed since the job was issued |
+| `model_mismatch` | the registration's model differs from the expected one |
+| `pipeline_mismatch` | the registration's pipeline differs from the expected one |
+| `tombstoned` | the row was deleted |
+| `dead_lettered` | the job ran out of attempts |
+
+For a registration with `p_dims`, `publish_result` raises `helix: invalid_value: ...` unless the value is a JSON array of exactly `p_dims` numbers. The job stays leased, so it is retried after its lease runs out, and dead-lettered if it keeps failing.
+
+## Internal functions
+
+Functions whose names start with `_` are internal and not for direct use. Only two of them are executable by PUBLIC, and neither reveals any rows:
+
+- `_canon_text`, which every `<table>_ai` view calls, reads only its argument.
+- `_is_member`, which the row-level security policies call, says only whether the caller is a member of a tenant.
