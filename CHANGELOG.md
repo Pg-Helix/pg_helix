@@ -1,11 +1,10 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-12)
 
 ### Added
 
 - Upgrade path from 0.1.0: run `ALTER EXTENSION helix UPDATE TO '0.2.0'` as a superuser, then run the post-install ownership script again. CI checks that an install upgraded this way matches a fresh 0.2.0 install in every catalog entry it lists (`ci/catalog.sql`: functions, tables, columns, views, indexes, constraints, policies, enum labels, owners, privileges and `pg_init_privs`).
-
 - `fail_job` lets a worker report an error and give its lease back; the job is retried after a delay and dead-lettered once its attempts run out. `helix_worker` is granted it in `examples/setup.sql`.
 - `purge_jobs(older_than)` deletes closed and dead-lettered jobs; not granted to anyone, so the owner or a scheduled job runs it.
 - Tenant membership: `helix_ai.tenant_member (tenant, member regrole)` lists which roles may act for which tenant (a NULL member for every role). Managed by the extension owner or a superuser.
