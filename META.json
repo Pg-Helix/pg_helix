@@ -30,6 +30,9 @@
       }
    },
    "tags": ["embeddings", "postgresql-extension"],
+   "no_index": {
+      "directory": [".github"]
+   },
    "meta-spec": {
       "version": "1.0.0",
       "url": "https://pgxn.org/meta/spec.txt"
