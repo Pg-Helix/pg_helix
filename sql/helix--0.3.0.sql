@@ -58,7 +58,9 @@ CREATE TABLE helix_ai.source (
     -- column order; NULL means the whole row. The digest, and what a
     -- worker receives, cover the key and these columns only, so a change
     -- to any other column queues nothing and reaches no worker.
-    tracked_columns  name[]
+    tracked_columns  name[],
+    -- The key backfill stopped at (0.3.0): the next call walks on from it.
+    backfill_after   jsonb
 );
 
 ALTER TABLE helix_ai.source ENABLE ROW LEVEL SECURITY;
@@ -1228,30 +1230,109 @@ $$;
 REVOKE ALL ON FUNCTION helix_ai.request_refresh(bigint, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.request_refresh(bigint, jsonb) TO PUBLIC;
 
--- backfill (0.2.0): queue existing rows of a registered table. A table's
--- rows from before register_source have no sidecar row and no job (0.1.0
--- queued nothing for them). Each call queues up to p_batch (1..100000)
--- rows that have no sidecar row yet, in key order, and returns how many:
--- call it until it returns 0. The same tenant and privilege checks as
--- request_refresh. Rows written meanwhile are queued by the capture
--- trigger and skipped here.
-CREATE FUNCTION helix_ai.backfill(p_source_id bigint, p_batch integer DEFAULT 1000)
+-- _backfill_one (0.3.0): queue one row for backfill, the way
+-- request_refresh does: take the key's sidecar row lock first (adding a
+-- placeholder if it has none), then read the row again in a new statement.
+-- A writer that changed or deleted the row either committed before the lock
+-- (the read sees it) or waits for it. So a row deleted after backfill's scan
+-- read it is never revived (0.2.0 set its tombstone back to pending). True
+-- if a job was queued. p_lookup finds the row by $2, the key, and returns
+-- its digest and key.
+CREATE FUNCTION helix_ai._backfill_one(p_source helix_ai.source, p_lookup text, p_key jsonb)
+RETURNS boolean
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai, pg_temp
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_placeholder boolean;
+    v_status      helix_ai.pseudo_column_status;
+    v_generation  bigint;
+    v_digest      text;
+    v_key         jsonb;
+BEGIN
+    INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status)
+    VALUES (p_source.id, p_source.tenant, p_key, 'pending')
+    ON CONFLICT (source_id, source_key) DO NOTHING;
+    v_placeholder := FOUND;
+    SELECT status, generation INTO v_status, v_generation FROM helix_ai.derived_value
+    WHERE source_id = p_source.id AND source_key_text = p_key::text
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN false;  -- the registration was removed concurrently
+    END IF;
+
+    EXECUTE p_lookup INTO v_digest, v_key USING p_source.key_columns, p_key;
+    IF v_digest IS NULL OR v_key IS DISTINCT FROM p_key THEN
+        -- The row is gone (its writer's trigger dealt with its value): drop
+        -- our placeholder, if we added one.
+        IF v_placeholder THEN
+            DELETE FROM helix_ai.derived_value WHERE source_id = p_source.id AND source_key_text = p_key::text;
+        END IF;
+        RETURN false;
+    END IF;
+
+    IF v_status = 'deleted' THEN
+        -- Back after leaving with no row trigger (a partition detached and
+        -- attached again): a new incarnation, as on an INSERT.
+        UPDATE helix_ai.derived_value
+        SET status = 'pending', value = NULL, source_digest = v_digest, generation = generation + 1
+        WHERE source_id = p_source.id AND source_key_text = p_key::text
+        RETURNING generation INTO v_generation;
+    ELSIF v_placeholder THEN
+        -- No value yet: queue the row as it is now.
+        UPDATE helix_ai.derived_value SET source_digest = v_digest
+        WHERE source_id = p_source.id AND source_key_text = p_key::text;
+    ELSE
+        RETURN false;  -- queued meanwhile
+    END IF;
+    PERFORM helix_ai._enqueue(p_source, p_key, v_digest, v_generation, false);
+    RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._backfill_one(helix_ai.source, text, jsonb) FROM PUBLIC;
+
+-- backfill: queue rows of a registered table that have no value (rows from
+-- before register_source, or a partition attached later), or whose value
+-- is marked deleted although the row is there. Each call queues up to
+-- p_batch (1..100000) of them and returns how many: call it until it
+-- returns 0. The same tenant and privilege checks as request_refresh. Rows
+-- written meanwhile are queued by the capture trigger and skipped here.
+-- 0.3.0: each row goes through _backfill_one (lock, then read again). The
+-- table is walked in key order from where the last call stopped, kept in
+-- source.backfill_after as {"key": ..., "types": [...]}, or {"done": true,
+-- "types": [...]} once the walk reached the end: calls then return 0 at
+-- once, until p_restart, attaching a partition with rows, or a change of
+-- the key's types (stored for that) starts a new walk. A call that meets only rows
+-- already queued walks on until it queues one or reaches the end.
+CREATE FUNCTION helix_ai.backfill(p_source_id bigint, p_batch integer DEFAULT 1000, p_restart boolean DEFAULT false)
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai, pg_temp
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
 AS $$
 DECLARE
-    v_source     helix_ai.source%ROWTYPE;
-    v_relid      oid;
-    v_generation bigint;
-    v_count      integer := 0;
-    r            record;
-    v_queued     jsonb[];
-    v_tenant     text;
+    v_source  helix_ai.source%ROWTYPE;
+    v_version xid;
+    v_state   jsonb;
+    v_window  integer;
+    v_relid   oid;
+    v_types   text[];
+    v_batch   integer := least(greatest(coalesce(p_batch, 1000), 1), 100000);
+    v_count   integer := 0;
+    v_seen    integer;
+    v_lookup  text;
+    v_first   text;
+    v_next    text;
+    v_after   jsonb;
+    v_done    boolean := false;
+    v_key     jsonb;
+    v_tenant  text;
 BEGIN
     v_tenant := helix_ai._tenant();
-    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id AND tenant = v_tenant;
+    SELECT * INTO v_source FROM helix_ai.source s WHERE s.id = p_source_id AND s.tenant = v_tenant;
     IF v_source.id IS NULL THEN
         RAISE EXCEPTION 'helix: source % not registered', p_source_id;
     END IF;
@@ -1261,49 +1342,70 @@ BEGIN
     IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on source % to backfill it', p_source_id;
     END IF;
-    PERFORM helix_ai._key_types(v_relid, v_source.key_columns);
+    v_types := helix_ai._key_types(v_relid, v_source.key_columns);
 
-    -- The keys already queued, read once: under derived_value's row-level
-    -- security a key lookup cannot use the index (jsonb = is not
-    -- leakproof), so probing it per table row would scan them all each time.
-    SELECT coalesce(array_agg(source_key), '{}') INTO v_queued
-    FROM helix_ai.derived_value WHERE source_id = v_source.id AND status <> 'deleted';
-
-    -- Rows in key order (the primary key index) whose key is not queued,
-    -- built with the same SQL key expression the <table>_ai view joins on
-    -- (the <> ALL is hashed); key and digest only for the rows returned.
-    -- ponytail: holds every queued key of the source in memory, and walks
-    -- past the rows already queued; resume from the last key if needed.
-    FOR r IN EXECUTE format(
-        'SELECT helix_ai._row_key_jsonb($1, x.r) AS k, %s AS d
-         FROM (SELECT t AS r FROM %I.%I AS t WHERE %s <> ALL ($2) ORDER BY %s LIMIT $3) AS x',
-        helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, '(x.r)'),
-        v_source.schema_name, v_source.table_name,
-        helix_ai._source_key_expr(v_relid, v_source.key_columns, 't'),
-        (SELECT string_agg(format('t.%I', c), ', ') FROM unnest(v_source.key_columns) AS c))
-        USING v_source.key_columns, v_queued, least(greatest(coalesce(p_batch, 1000), 1), 100000)
-    LOOP
-        -- A row whose value was marked deleted (its partition detached,
-        -- then attached again) comes back as a new incarnation, as on an
-        -- INSERT. A writer may have queued the row since: skip it then.
-        INSERT INTO helix_ai.derived_value (source_id, tenant, source_key, status, source_digest)
-        VALUES (v_source.id, v_source.tenant, r.k, 'pending', r.d)
-        ON CONFLICT (source_id, source_key) DO UPDATE
-            SET status = 'pending', value = NULL, source_digest = EXCLUDED.source_digest,
-                generation = helix_ai.derived_value.generation + 1
-            WHERE helix_ai.derived_value.status = 'deleted'
-        RETURNING generation INTO v_generation;
-        IF FOUND THEN
-            PERFORM helix_ai._enqueue(v_source, r.k, r.d, v_generation, false);
-            v_count := v_count + 1;
+    -- Where the walk is, with the registration's row version read in the
+    -- same statement (the UPDATE at the end checks it).
+    SELECT s.xmin, s.backfill_after INTO v_version, v_state FROM helix_ai.source s WHERE s.id = v_source.id;
+    IF NOT coalesce(p_restart, false) AND v_state -> 'types' = to_jsonb(v_types) THEN
+        IF v_state ? 'done' THEN
+            RETURN 0;  -- the walk is done
         END IF;
+        v_after := v_state -> 'key';
+    END IF;
+
+    -- One row by key (the key's canonical text read back as its type, in
+    -- the fixed settings above), and the next rows in the primary key's
+    -- order, from the start or after a key.
+    SELECT format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE %s',
+                  helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, 't'),
+                  v_relid::regclass,
+                  string_agg(format('t.%I = ($2 ->> %L)::%s', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord)),
+           format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t ORDER BY %s LIMIT $3',
+                  v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord)),
+           format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE ROW(%s) > ROW(%s) ORDER BY %s LIMIT $3',
+                  v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord),
+                  string_agg(format('($2 ->> %L)::%s', k.col, k.typ), ', ' ORDER BY k.ord),
+                  string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord))
+    INTO v_lookup, v_first, v_next
+    FROM unnest(v_source.key_columns, v_types) WITH ORDINALITY AS k(col, typ, ord);
+
+    -- A window of at least 1000 rows at a time. Each row's value is looked
+    -- up on its own, by the indexed text copy of the key: a join against all
+    -- of the registration's values let the planner scan them once per row.
+    v_window := greatest(v_batch, 1000);
+    WHILE v_count < v_batch LOOP
+        v_seen := 0;
+        FOR v_key IN EXECUTE CASE WHEN v_after IS NULL THEN v_first ELSE v_next END
+            USING v_source.key_columns, v_after, v_window
+        LOOP
+            v_seen := v_seen + 1;
+            v_after := v_key;
+            CONTINUE WHEN EXISTS (SELECT 1 FROM helix_ai.derived_value dv
+                                  WHERE dv.source_id = v_source.id AND dv.source_key_text = v_key::text
+                                    AND dv.status <> 'deleted');
+            IF helix_ai._backfill_one(v_source, v_lookup, v_key) THEN
+                v_count := v_count + 1;
+                EXIT WHEN v_count >= v_batch;
+            END IF;
+        END LOOP;
+        v_done := v_seen < v_window AND v_count < v_batch;
+        EXIT WHEN v_done;
     END LOOP;
+    -- Only if no one changed the registration meanwhile (its row version):
+    -- a partition attached during this call started a new walk, which must
+    -- not be lost. (An ATTACH with rows, which resets the walk, waits for a
+    -- transaction that called backfill to end.)
+    UPDATE helix_ai.source s
+    SET backfill_after = CASE WHEN v_done THEN jsonb_build_object('done', true, 'types', to_jsonb(v_types))
+                              ELSE jsonb_build_object('key', v_after, 'types', to_jsonb(v_types)) END
+    WHERE s.id = v_source.id AND s.xmin = v_version;
     RETURN v_count;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION helix_ai.backfill(bigint, integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer) TO PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai.backfill(bigint, integer, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer, boolean) TO PUBLIC;
 
 -- _holds (0.3.0): was job p_job's lease at epoch p_epoch handed to the
 -- caller's role? Checked first, so another role learns nothing about the
@@ -1934,10 +2036,12 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
-    v_part  regclass;
-    v_rows  boolean;
-    v_id    bigint;
-    v_count bigint;
+    v_part   regclass;
+    v_rows   boolean;
+    v_id     bigint;
+    v_count  bigint;
+    v_src    record;
+    v_tenant text := current_setting('helix.tenant', true);
 BEGIN
     IF EXISTS (SELECT 1 FROM helix_ai.partition p
                WHERE p.root = p_root
@@ -1977,6 +2081,13 @@ BEGIN
             v_rows := true;
         END;
         IF v_rows THEN
+            -- Its rows are behind any backfill walk already done: start a new one.
+            FOR v_src IN SELECT src.id, src.tenant FROM helix_ai.source src
+                         WHERE to_regclass(format('%I.%I', src.schema_name, src.table_name)) = p_root LOOP
+                PERFORM set_config('helix.tenant', v_src.tenant, true);
+                UPDATE helix_ai.source SET backfill_after = NULL WHERE id = v_src.id;
+            END LOOP;
+            PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
             RAISE WARNING 'helix: rows already in partition % were not queued', v_part
                 USING HINT = format('Call helix_ai.backfill() for %s (as a member of its tenant) until it returns 0.', p_root);
         END IF;

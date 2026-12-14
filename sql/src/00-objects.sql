@@ -54,7 +54,9 @@ CREATE TABLE helix_ai.source (
     -- column order; NULL means the whole row. The digest, and what a
     -- worker receives, cover the key and these columns only, so a change
     -- to any other column queues nothing and reaches no worker.
-    tracked_columns  name[]
+    tracked_columns  name[],
+    -- The key backfill stopped at (0.3.0): the next call walks on from it.
+    backfill_after   jsonb
 );
 
 ALTER TABLE helix_ai.source ENABLE ROW LEVEL SECURITY;

@@ -15,7 +15,7 @@ Each guarantee names the tests that check it on PostgreSQL 16, 17 and 18. A bare
 | A worker sees only what it is granted: jobs of its granted tenants and models, and only the key and tracked columns. A grant for one model gives nothing for another. | `k7_scoped_workers`, `k3_worker_role_boundary`, `k3_get_job_input` |
 | Partitioned tables are captured, whichever partition a row is in. Rows that leave through a detached or dropped partition are marked `deleted`. | `k4_partitioned`, `k10_ddl_guard` |
 | Schema changes that would break capture are refused. | `k10_ddl_guard` |
-| Existing rows can be queued, and malformed embedding results are refused. | `k9_backfill_and_values` |
+| Existing rows can be queued, also while they are being changed or deleted: a deleted row is never queued or revived. Malformed embedding results are refused. | `k9_backfill_and_values`, `k14_backfill`, concurrency "backfill vs a concurrent delete / update / reinsert" (rows in a partition being detached are not queued: "backfill vs a concurrent DETACH PARTITION", where backfill waits for the detach) |
 | A misconfigured install is refused or reported. | `k8_check_install`, `ci/install-check.sh` |
 | A dump and restore keeps helix's registrations, values, jobs, members and grants. | `ci/install-check.sh` |
 | Upgrading from 0.1.0 gives the same catalog as a fresh install, and repairs 0.1.0's data. | `ci/upgrade-check.sh` |
@@ -28,7 +28,6 @@ Each guarantee names the tests that check it on PostgreSQL 16, 17 and 18. A bare
 - **One tenant per table.** A table is registered by one tenant, and `<table>_ai` shows the first registration of it.
 - **Superusers.** Superusers and `BYPASSRLS` roles bypass row-level security. Dump and restore as a superuser, then run the post-install ownership script again.
 - **Row-level security on your tables.** If an application table has row-level security, `helix_owner` needs a policy that sees every row.
-- **Backfill.** Each `backfill` call walks past the rows already queued. On a large table, use a large batch.
 - **`<table>_ai` view.** A key column's type can change once `<table>_ai` is dropped. Don't drop the view.
 - **Dropping roles.** helix cannot see role drops. Delete a role's rows from `tenant_member` and `worker_grant` before dropping the role.
 - **Performance.** There are no performance benchmarks beyond the index check and the timings stated in the [CHANGELOG](../CHANGELOG.md).

@@ -47,7 +47,7 @@ python3 examples/worker.py --dsn "dbname=helix_quickstart" --model embed-demo:re
   - `USAGE, CREATE` on each schema whose tables you register, for the `<table>_ai` views;
   - `SELECT, TRIGGER` on those tables.
 
-  `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`.
+  `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`; after adding such a policy, start a new backfill walk with `p_restart => true`.
 - **`helix_worker`** is the role your worker connects as. It needs:
   - `USAGE` on schema `helix_ai`;
   - `EXECUTE` on `claim_job`, `get_job_input`, `publish_result` and `fail_job`;
