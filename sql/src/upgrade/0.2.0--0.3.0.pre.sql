@@ -1,0 +1,3 @@
+-- Upgrade 0.2.0 -> 0.3.0, part 1: changes to tables, types and other
+-- objects, made before the functions below are replaced. ci/upgrade-check.sh
+-- fails if an upgraded install's catalog differs from a fresh install.

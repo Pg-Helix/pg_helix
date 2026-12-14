@@ -1,5 +1,5 @@
 EXTENSION    = helix
-DATA         = sql/helix--0.1.0.sql sql/helix--0.2.0.sql sql/helix--0.1.0--0.2.0.sql sql/helix_post_install_ownership.sql
+DATA         = sql/helix--0.1.0.sql sql/helix--0.2.0.sql sql/helix--0.3.0.sql sql/helix--0.1.0--0.2.0.sql sql/helix--0.2.0--0.3.0.sql sql/helix_post_install_ownership.sql
 REGRESS_OPTS = --inputdir=test/regress
 REGRESS      = setup register_basic register_composite_key register_rejects_keyless register_requires_trigger_privilege tenant_isolation status_view identifier_injection \
                k3_capture_and_claim k3_publish_result_cas k3_tombstone k3_lease_expiry k3_worker_role_boundary \
@@ -28,3 +28,9 @@ concurrency-check:
 .PHONY: concurrency-selftest
 concurrency-selftest:
 	sh test/concurrency/selftest.sh
+
+# Rebuild the version in development (install and upgrade script) from
+# sql/src/. ci/check-version.sh fails if the committed files are stale.
+.PHONY: sql
+sql:
+	sh ci/build-sql.sh

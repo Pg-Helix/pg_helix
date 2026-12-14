@@ -9,7 +9,7 @@ cd /build && make clean >/dev/null && make && make install
 su postgres -c "initdb -D /tmp/pg >/dev/null && pg_ctl -D /tmp/pg -w -o '-k /tmp -c listen_addresses=' start >/dev/null"
 su postgres -c "cd /build && PGHOST=/tmp make installcheck" || { cat /build/regression.diffs 2>/dev/null; exit 1; }
 # Installable versions: every release plus the current default (setup.out checks version() returns the default).
-[ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT string_agg(version, ' ' ORDER BY version) FROM pg_available_extension_versions WHERE name = 'helix'\"")" = "0.1.0 0.2.0" ] || { echo "version check failed"; exit 1; }
+[ "$(su postgres -c "psql -h /tmp -XAtc \"SELECT string_agg(version, ' ' ORDER BY version) FROM pg_available_extension_versions WHERE name = 'helix'\"")" = "0.1.0 0.2.0 0.3.0" ] || { echo "version check failed"; exit 1; }
 # Upgrading from each release must give the same catalog as a fresh install.
 su postgres -c "cd /build && PGHOST=/tmp sh ci/upgrade-check.sh"
 # Owner refusal, and dump/restore keeping helix's data.

@@ -124,7 +124,7 @@ INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_
 SELECT helix_ai.version();
  version 
 ---------
- 0.2.0
+ 0.3.0
 (1 row)
 
 SELECT nspname FROM pg_namespace WHERE nspname = 'helix_ai';

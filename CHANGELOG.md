@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+### Changed
+
+- The install and upgrade scripts are now built from modules in `sql/src/` (`make sql`); CI fails if the committed scripts are out of date. No change in behaviour.
+
+### Upgrade notes (from 0.2.0)
+
+- The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.
+
 ## 0.2.0 (2026-12-12)
 
 ### Added
