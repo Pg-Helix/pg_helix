@@ -62,4 +62,10 @@ cc_run_scenario \
     setup_deadletter_vs_write.sql session_dw_writer.sql session_dw_claim.sql check_deadletter_vs_write.sql \
     || fail=1
 
+cc_run_scenario \
+    "publish_result that waits on a lock past its lease: stale_lease" \
+    "helix_cc_lw_$RUN_ID" \
+    setup_lease_wait.sql session_lw_holder.sql session_lw_worker.sql check_lease_wait.sql \
+    || fail=1
+
 exit $fail

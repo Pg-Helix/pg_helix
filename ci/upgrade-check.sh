@@ -86,3 +86,21 @@ acl=$($PSQL -d helix_up_acl -XAtc "SELECT has_function_privilege('public', 'heli
 dropdb helix_up_acl
 [ "$acl" = f ] || { echo "upgrade privilege check FAILED: the upgrade granted EXECUTE on backfill to PUBLIC again"; exit 1; }
 echo "upgrade privileges ok: a revoked grant stays revoked through 0.2.0 -> $to"
+
+# A 0.2.0 job waiting to be retried (fail_job) keeps its retry time as
+# available_at, holds no lease, and its next epoch cannot publish (0.3.0).
+dropdb --if-exists helix_up_retry
+createdb helix_up_retry
+$PSQL -d helix_up_retry -c "CREATE EXTENSION helix VERSION '0.2.0'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" -c "INSERT INTO helix_ai.worker_grant VALUES (NULL, NULL, NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'm', 'r1', 'p1')" -c "INSERT INTO public.r VALUES (1)" \
+    -c "SELECT helix_ai.fail_job(j.job_id, j.lease_epoch, 'down', 600) FROM helix_ai.claim_job('m:r1', 300) AS j" > /dev/null
+$PSQL -d helix_up_retry -c "ALTER EXTENSION helix UPDATE TO '$to'" > /dev/null
+retry=$($PSQL -d helix_up_retry -XAt -c "SELECT deadline IS NULL AND available_at > now() + interval '500 seconds' FROM helix_ai.job" \
+    -c "SELECT helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '\"v\"') FROM helix_ai.job" \
+    -c "SELECT helix_ai.claim_job('m:r1') IS NULL" | tr '\n' ' ')
+dropdb helix_up_retry
+[ "$retry" = "t stale_lease t " ] || { echo "upgrade retry check FAILED: '$retry'"; exit 1; }
+echo "upgrade retry ok: a 0.2.0 job waiting to be retried holds no lease after 0.2.0 -> $to"

@@ -166,7 +166,7 @@ CREATE TABLE helix_ai.job (
     -- against the CURRENT state (helix_ai.derived_value/helix_ai.source) to
     -- decide the five outcomes below -- comparing a job against itself
     -- would never catch anything, since nothing here ever changes post-insert
-    -- except attempts/lease_epoch/completed_at/dead_letter.
+    -- except the lease, retry and closing columns below.
     source_digest    text NOT NULL,
     -- Frozen like source_digest (ADR-0006 decision 3): the generation
     -- helix_ai.derived_value carried for this key at enqueue time.
@@ -186,7 +186,14 @@ CREATE TABLE helix_ai.job (
     -- it with ('stale_source', 'model_mismatch', 'pipeline_mismatch').
     closed_reason    text,
     -- The last error a worker reported through fail_job (0.2.0).
-    last_error       text
+    last_error       text,
+    -- When a job a worker gave back (fail_job) may be claimed again
+    -- (0.3.0). deadline is only ever a lease's end; NULL when not leased.
+    available_at     timestamptz,
+    -- The OID of the role that holds the current lease (0.3.0): the lease
+    -- is that role's, not any granted worker's. A plain oid, not regrole:
+    -- this table is dumped, and a restore must not need the worker's role.
+    leased_by        oid
 );
 
 CREATE INDEX job_claimable_idx ON helix_ai.job (target_model, created_at)

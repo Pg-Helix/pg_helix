@@ -92,7 +92,7 @@ SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'targ
 RESET ROLE;
 INSERT INTO public.k5_docs VALUES (4, 'z');
 SET ROLE helix_worker;
-SELECT j.deadline > now() AS lease_at_least_1s, j.deadline <= now() + interval '3600 seconds' AS lease_at_most_1h
+SELECT j.deadline > now() AS lease_at_least_1s, j.deadline <= clock_timestamp() + interval '3600 seconds' AS lease_at_most_1h
 FROM helix_ai.claim_job('k5-model:rev1', 100000) AS j;
 RESET ROLE;
 

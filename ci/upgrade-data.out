@@ -380,13 +380,13 @@ SELECT outcome AS register_old_parent FROM old_parent;
 (1 row)
 
 RESET helix.tenant;
--- The worker that held a lease across the upgrade: its job was closed as
--- superseded, so it gets stale_source.
+-- The worker that held a lease across the upgrade: leases end in an
+-- upgrade (0.3.0: no role holds one afterwards), so it gets stale_lease.
 SELECT helix_ai.publish_result(job_id, lease_epoch, source_digest, target_model, pipeline_version, '"x"') AS leased_publish
 FROM public.up_lease;
  leased_publish 
 ----------------
- stale_source
+ stale_lease
 (1 row)
 
 -- 0.1.0 had no tenant membership: each tenant with registrations got a
