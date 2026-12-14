@@ -84,9 +84,7 @@ BEGIN
         RETURN 0;
     END IF;
     -- Rows hidden from helix_owner would look gone: then mark nothing.
-    IF NOT pg_catalog.has_table_privilege(v_relid, 'SELECT')
-       OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
-                  AND c.relrowsecurity AND c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)) THEN
+    IF NOT helix_ai._reads_all_rows(v_relid) THEN
         RAISE WARNING 'helix: values of % whose rows may have left it were not checked: helix_owner cannot read all of its rows', v_relid
             USING HINT = 'Mark them deleted by hand, or grant helix_owner SELECT (and a row-level security policy that sees every row).';
         RETURN 0;

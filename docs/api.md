@@ -13,6 +13,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | `publish_result(p_job_id uuid, p_lease_epoch integer, p_expected_digest text, p_expected_model text, p_expected_pipeline text, p_value jsonb)` | `helix_ai.publish_outcome` | granted roles (`helix_worker`) |
 | `purge_jobs(p_older_than interval DEFAULT '7 days')` | `bigint` (jobs deleted) | owner only (no grant) |
 | `check_install()` | `TABLE (problem text)` | owner and superusers (no grant) |
+| `check_consistency(p_source_id bigint DEFAULT NULL)` | `TABLE (source_id bigint, source_key jsonb, problem text)` | owner and superusers (no grant) |
 | `version()` | `text` | PUBLIC |
 
 `register_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).

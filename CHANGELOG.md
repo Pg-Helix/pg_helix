@@ -2,6 +2,10 @@
 
 ## 0.3.0 (unreleased)
 
+### Added
+
+- `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.
+
 ### Changed
 
 - The install and upgrade scripts are now built from modules in `sql/src/` (`make sql`); CI fails if the committed scripts are out of date. No change in behaviour.
