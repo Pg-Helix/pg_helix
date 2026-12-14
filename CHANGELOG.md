@@ -8,10 +8,18 @@
 
 ### Changed
 
+- A lease belongs to the role that claimed the job: another role, even one granted the same tenant and model, can no longer read the input, publish or fail it. `helix_ai.job` has two new columns: `leased_by` (that role) and `available_at` (when a job handed back with `fail_job` may be claimed again). `deadline` is now only a lease's end.
+- `claim_job` goes on to the next job after dead-lettering one; it returns NULL only when there is nothing to claim (0.2.0 returned NULL, so a worker that stops on NULL stopped early).
 - The install and upgrade scripts are now built from modules in `sql/src/` (`make sql`); CI fails if the committed scripts are out of date. No change in behaviour.
+
+### Fixed
+
+- After `fail_job`, the next lease epoch, which no worker had claimed, could publish, read the input and fail the job until the retry time: `fail_job` had moved the deadline to the retry time. Epochs are sequential, so the worker that had just failed could publish at epoch + 1. (`k13_lease_state`)
+- A lease was checked against `now()`, the start of the caller's transaction, so a `publish_result` that started inside its lease and got its locks after the lease ran out was accepted. Leases are now checked against the real time after the locks. (concurrency "publish_result that waits on a lock past its lease")
 
 ### Upgrade notes (from 0.2.0)
 
+- Leases held while upgrading end: their workers get `stale_lease`, and the jobs can be claimed again once the old deadline passes.
 - The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.
 
 ## 0.2.0 (2026-12-12)

@@ -57,9 +57,12 @@ RESET ROLE;
 DELETE FROM helix_ai.worker_grant WHERE member = 'k7_worker'::regrole AND target_model = 'k7-other-model:rev1';
 
 -- Granted k7-b for any model: it now receives the key and tracked column
--- only, never the ssn.
+-- only, never the ssn. (The lease above is the superuser's, who claimed
+-- it (0.3.0): handed back, then claimed by k7_worker itself.)
 INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('k7_worker', 'k7-b', NULL);
+SELECT helix_ai.fail_job(:'b_job_id', :b_lease_epoch, 'handed over', 0) AS handed_over;
 SET ROLE k7_worker;
+SELECT j.* FROM helix_ai.claim_job('k7-model:rev1', 300) AS j \gset b_
 SELECT helix_ai.get_job_input(:'b_job_id', :b_lease_epoch) AS input;
 SELECT helix_ai.publish_result(:'b_job_id', :b_lease_epoch, :'b_source_digest', :'b_target_model', :'b_pipeline_version', '"v1"') AS publish;
 RESET ROLE;

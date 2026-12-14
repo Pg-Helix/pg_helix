@@ -6,6 +6,14 @@
 -- objects, made before the functions below are replaced. ci/upgrade-check.sh
 -- fails if an upgraded install's catalog differs from a fresh install.
 
+-- Leases (0.3.0): a job's retry time is kept apart from its lease's end,
+-- and a lease records the role holding it. 0.2.0 kept the retry time in
+-- deadline; open jobs become claimable at that time, and leases held while
+-- upgrading end (their workers get stale_lease).
+ALTER TABLE helix_ai.job ADD COLUMN available_at timestamptz, ADD COLUMN leased_by oid;
+UPDATE helix_ai.job SET available_at = deadline, deadline = NULL
+WHERE completed_at IS NULL AND NOT dead_letter AND deadline IS NOT NULL;
+
 CREATE OR REPLACE FUNCTION helix_ai.version() RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE RETURN '0.3.0';
 
 
@@ -1066,6 +1074,35 @@ END;
 $$;
 
 
+-- _holds (0.3.0): was job p_job's lease at epoch p_epoch handed to the
+-- caller's role? Checked first, so another role learns nothing about the
+-- job (not even why it closed). An epoch fail_job moved past, which
+-- nobody claimed, has no holder.
+CREATE OR REPLACE FUNCTION helix_ai._holds(p_job helix_ai.job, p_epoch integer)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+    SELECT coalesce(p_epoch > 0 AND p_job.lease_epoch = p_epoch
+                    AND p_job.leased_by = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = helix_ai._caller()),
+                    false)
+$$;
+
+
+-- _lease_live (0.3.0): does the caller hold that lease right now? Measured
+-- against the real time (clock_timestamp()), not the transaction's start,
+-- so a call that waited on a lock past the deadline holds no lease.
+CREATE OR REPLACE FUNCTION helix_ai._lease_live(p_job helix_ai.job, p_epoch integer)
+RETURNS boolean
+LANGUAGE sql
+VOLATILE
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+    SELECT helix_ai._holds(p_job, p_epoch) AND coalesce(p_job.deadline >= pg_catalog.clock_timestamp(), false)
+$$;
+
+
 -- claim_job leases one claimable job for the model the caller declares
 -- itself able to serve (p_target_model, required -- ADR-0006 decision 6: a
 -- worker only ever claims jobs for its own declared model). FOR UPDATE SKIP
@@ -1087,6 +1124,7 @@ DECLARE
     v_job         helix_ai.job%ROWTYPE;
     v_all_tenants boolean;
     v_tenants     text[];
+    v_prev_tenant text;
 BEGIN
     -- A lease of 0 or a huge one, or a retry budget of 0, is a caller bug
     -- that would make jobs unclaimable or stuck: clamp to sane bounds.
@@ -1103,52 +1141,66 @@ BEGIN
            OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
                       WHERE r.oid = g.member AND pg_catalog.pg_has_role(helix_ai._caller(), r.oid, 'USAGE')));
 
-    SELECT job_id INTO v_job_id
-    FROM helix_ai.job
-    WHERE completed_at IS NULL
-      AND NOT dead_letter
-      AND target_model = p_target_model
-      AND (deadline IS NULL OR deadline < now())
-      -- Only jobs of tenants this role is granted for this model (0.2.0).
-      AND (v_all_tenants OR tenant = ANY (v_tenants))
-    ORDER BY created_at
-    FOR UPDATE SKIP LOCKED
-    LIMIT 1;
+    -- A job dead-lettered here is not the caller's answer: go on to the
+    -- next one (0.3.0; 0.2.0 returned NULL, which a worker reads as "no
+    -- work left").
+    LOOP
+        SELECT job_id INTO v_job_id
+        FROM helix_ai.job
+        WHERE completed_at IS NULL
+          AND NOT dead_letter
+          AND target_model = p_target_model
+          -- Not leased, and past any retry delay (0.3.0: the real time, and the
+          -- retry time apart from the lease's end).
+          AND (deadline IS NULL OR deadline < pg_catalog.clock_timestamp())
+          AND (available_at IS NULL OR available_at <= pg_catalog.clock_timestamp())
+          -- Only jobs of tenants this role is granted for this model (0.2.0).
+          AND (v_all_tenants OR tenant = ANY (v_tenants))
+        ORDER BY created_at
+        FOR UPDATE SKIP LOCKED
+        LIMIT 1;
 
-    IF v_job_id IS NULL THEN
-        RETURN NULL;
-    END IF;
+        IF v_job_id IS NULL THEN
+            RETURN NULL;
+        END IF;
 
-    UPDATE helix_ai.job SET attempts = attempts + 1 WHERE job_id = v_job_id
-    RETURNING * INTO v_job;
+        UPDATE helix_ai.job SET attempts = attempts + 1 WHERE job_id = v_job_id
+        RETURNING * INTO v_job;
 
-    IF v_job.attempts > p_max_attempts THEN
-        UPDATE helix_ai.job SET dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
-        WHERE job_id = v_job_id;
-        -- helix_ai.derived_value is tenant-RLS'd and a worker session
-        -- normally has no helix.tenant: take it from the job, as
-        -- publish_result does, or this UPDATE silently matches no row.
-        PERFORM set_config('helix.tenant', v_job.tenant, true);
-        -- Writers lock this row before the job (which this call already
-        -- holds): SKIP LOCKED, not wait, or the two could deadlock. A
-        -- writer holding it is changing the row and queues a new job.
-        UPDATE helix_ai.derived_value
-        SET status = 'failed'
-        WHERE (source_id, source_key) IN (
-            SELECT source_id, source_key FROM helix_ai.derived_value
-            WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
-              AND source_digest = v_job.source_digest AND generation = v_job.source_generation
-              AND status = 'pending'
-            FOR UPDATE SKIP LOCKED);
-        RETURN NULL;
-    END IF;
+        IF v_job.attempts > p_max_attempts THEN
+            UPDATE helix_ai.job SET dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
+            WHERE job_id = v_job_id;
+            -- helix_ai.derived_value is tenant-RLS'd and a worker session
+            -- normally has no helix.tenant: take it from the job, as
+            -- publish_result does, or this UPDATE silently matches no row.
+            v_prev_tenant := current_setting('helix.tenant', true);
+            PERFORM set_config('helix.tenant', v_job.tenant, true);
+            -- Writers lock this row before the job (which this call already
+            -- holds): SKIP LOCKED, not wait, or the two could deadlock. A
+            -- writer holding it is changing the row and queues a new job.
+            UPDATE helix_ai.derived_value
+            SET status = 'failed'
+            WHERE (source_id, source_key) IN (
+                SELECT source_id, source_key FROM helix_ai.derived_value
+                WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
+                  AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+                  AND status = 'pending'
+                FOR UPDATE SKIP LOCKED);
+            -- The caller's tenant again, before the next job (0.3.0).
+            PERFORM set_config('helix.tenant', coalesce(v_prev_tenant, ''), true);
+            CONTINUE;
+        END IF;
 
-    UPDATE helix_ai.job
-    SET lease_epoch = lease_epoch + 1, deadline = now() + make_interval(secs => p_lease_seconds)
-    WHERE job_id = v_job_id
-    RETURNING * INTO v_job;
+        UPDATE helix_ai.job
+        SET lease_epoch = lease_epoch + 1,
+            deadline = pg_catalog.clock_timestamp() + make_interval(secs => p_lease_seconds),
+            available_at = NULL,
+            leased_by = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = helix_ai._caller())
+        WHERE job_id = v_job_id
+        RETURNING * INTO v_job;
 
-    RETURN v_job;
+        RETURN v_job;
+    END LOOP;
 END;
 $$;
 
@@ -1220,8 +1272,8 @@ BEGIN
     -- handoff review's finding #3 reproduced against get_job_input:
     -- a caller presenting epoch 0 has not claimed anything, regardless
     -- of whether it happens to equal the job's own still-unclaimed epoch.
-    IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
-       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch THEN
+    -- And only the role it was handed to (0.3.0).
+    IF p_lease_epoch IS NULL OR NOT helix_ai._holds(v_job, p_lease_epoch) THEN
         RETURN 'stale_lease';
     END IF;
 
@@ -1248,7 +1300,7 @@ BEGIN
     IF v_job.dead_letter THEN
         RETURN 'dead_lettered';
     END IF;
-    IF v_job.lease_epoch <> p_lease_epoch THEN
+    IF NOT helix_ai._holds(v_job, p_lease_epoch) THEN
         RETURN 'stale_lease';
     END IF;
     -- A job closed under a valid lease says why (0.2.0): its row changed
@@ -1262,8 +1314,10 @@ BEGIN
             ELSE 'stale_lease' END::helix_ai.publish_outcome;
     END IF;
     -- A lease past its deadline is over even before another worker
-    -- claims the job again (0.2.0; 0.1.0 accepted it until then).
-    IF v_job.deadline < now() THEN
+    -- claims the job again (0.2.0; 0.1.0 accepted it until then). Checked
+    -- here, after the locks, in real time, and for the role holding it
+    -- (0.3.0).
+    IF NOT helix_ai._lease_live(v_job, p_lease_epoch) THEN
         RETURN 'stale_lease';
     END IF;
 
@@ -1321,14 +1375,18 @@ SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 BEGIN
-    UPDATE helix_ai.job
+    UPDATE helix_ai.job j
     SET last_error = left(p_error, 10000),
-        -- Ends the failing worker's lease: its epoch no longer publishes.
+        -- Ends the failing worker's lease: its epoch no longer publishes,
+        -- and the next epoch is nobody's until claim_job hands it out.
         lease_epoch = lease_epoch + 1,
-        deadline = now() + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
-    WHERE job_id = p_job_id AND completed_at IS NULL AND NOT dead_letter
-      AND p_lease_epoch > 0 AND lease_epoch = p_lease_epoch AND deadline >= now()
-      AND helix_ai._may_work(tenant, target_model);
+        deadline = NULL,
+        leased_by = NULL,
+        available_at = pg_catalog.clock_timestamp()
+            + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
+    WHERE j.job_id = p_job_id AND j.completed_at IS NULL AND NOT j.dead_letter
+      AND helix_ai._lease_live(j, p_lease_epoch)
+      AND helix_ai._may_work(j.tenant, j.target_model);
     RETURN FOUND;
 END;
 $$;
@@ -1387,13 +1445,11 @@ BEGIN
     IF v_job.job_id IS NOT NULL AND NOT helix_ai._may_work(v_job.tenant, v_job.target_model) THEN
         RAISE EXCEPTION 'helix: not_granted: % may not work this job (helix_ai.worker_grant)', helix_ai._caller();
     END IF;
-    IF p_lease_epoch IS NOT NULL AND p_lease_epoch > 0 AND v_job.lease_epoch = p_lease_epoch
-       AND v_job.closed_reason IN ('superseded', 'tombstoned') THEN
+    IF helix_ai._holds(v_job, p_lease_epoch) AND v_job.closed_reason IN ('superseded', 'tombstoned') THEN
         RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
     END IF;
-    IF p_lease_epoch IS NULL OR p_lease_epoch <= 0
-       OR v_job.job_id IS NULL OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
-       OR v_job.lease_epoch = 0 OR v_job.lease_epoch <> p_lease_epoch OR v_job.deadline < now() THEN
+    IF v_job.job_id IS NULL OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
+       OR NOT helix_ai._lease_live(v_job, p_lease_epoch) THEN
         RAISE EXCEPTION 'helix: lease_invalid: job is not currently leased at epoch %', p_lease_epoch;
     END IF;
 
@@ -1409,6 +1465,11 @@ BEGIN
 
     IF v_dv_status IS NULL OR v_dv_status = 'deleted' OR v_generation <> v_job.source_generation THEN
         RAISE EXCEPTION 'helix: stale_source: this job''s source row has changed since it was issued';
+    END IF;
+    -- The lock may have been waited for past the lease's end (0.3.0).
+    SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id;
+    IF v_job.completed_at IS NOT NULL OR v_job.dead_letter OR NOT helix_ai._lease_live(v_job, p_lease_epoch) THEN
+        RAISE EXCEPTION 'helix: lease_invalid: job is not currently leased at epoch %', p_lease_epoch;
     END IF;
 
     SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
@@ -1882,4 +1943,23 @@ $$;
 
 -- New in 0.3.0 (the generated function part leaves grants out).
 REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._holds(helix_ai.job, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._lease_live(helix_ai.job, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.check_consistency(bigint) FROM PUBLIC;
+
+-- Functions this upgrade adds belong to the role running it. Give them to
+-- helix_ai's owner now, as the post-install ownership script would: helix's
+-- own functions run as that owner and call them, so until then every worker
+-- call would fail.
+DO $$
+DECLARE
+    v_owner oid := (SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai');
+    f       regprocedure;
+BEGIN
+    FOR f IN SELECT p.oid FROM pg_catalog.pg_proc p
+             JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+             JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid AND e.extname = 'helix'
+             WHERE p.proowner <> v_owner LOOP
+        EXECUTE format('ALTER FUNCTION %s OWNER TO %I', f, pg_catalog.pg_get_userbyid(v_owner));
+    END LOOP;
+END $$;

@@ -23,7 +23,7 @@ SELECT closed_reason, count(*) FROM helix_ai.job WHERE source_id = :k5_source_id
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'old_job_id', :old_lease_epoch);
 ERROR:  helix: stale_source: this job's source row has changed since it was issued
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 23 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 22 at RAISE
 SELECT helix_ai.publish_result(:'old_job_id', :old_lease_epoch, :'old_source_digest', :'old_target_model', :'old_pipeline_version', '"old"') AS old_publish;
  old_publish  
 --------------
@@ -198,7 +198,7 @@ SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'targ
 RESET ROLE;
 INSERT INTO public.k5_docs VALUES (4, 'z');
 SET ROLE helix_worker;
-SELECT j.deadline > now() AS lease_at_least_1s, j.deadline <= now() + interval '3600 seconds' AS lease_at_most_1h
+SELECT j.deadline > now() AS lease_at_least_1s, j.deadline <= clock_timestamp() + interval '3600 seconds' AS lease_at_most_1h
 FROM helix_ai.claim_job('k5-model:rev1', 100000) AS j;
  lease_at_least_1s | lease_at_most_1h 
 -------------------+------------------
@@ -232,7 +232,7 @@ UPDATE helix_ai.job SET deadline = now() - interval '1 second' WHERE job_id = :'
 SET ROLE helix_worker;
 SELECT helix_ai.get_job_input(:'exp_job_id', :exp_lease_epoch);
 ERROR:  helix: lease_invalid: job is not currently leased at epoch 1
-CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 28 at RAISE
+CONTEXT:  PL/pgSQL function get_job_input(uuid,integer) line 26 at RAISE
 SELECT helix_ai.publish_result(:'exp_job_id', :exp_lease_epoch, :'exp_source_digest', :'exp_target_model', :'exp_pipeline_version', '"late"') AS expired_publish;
  expired_publish 
 -----------------

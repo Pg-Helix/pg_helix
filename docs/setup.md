@@ -117,7 +117,7 @@ For a job the caller is not granted:
 
 As with `tenant_member`, delete a role's rows before `DROP ROLE`.
 
-`get_job_input`, `publish_result`, and `claim_job` when it dead-letters a job, set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call its own transaction. Autocommit does this.
+`get_job_input` and `publish_result` set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call its own transaction. Autocommit does this.
 
 ## Partitioned tables
 

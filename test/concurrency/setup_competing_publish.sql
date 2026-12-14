@@ -23,7 +23,10 @@ GRANT SELECT, INSERT ON public.cc_publish_results TO helix_worker;
 -- re-claim the SAME job at a higher epoch (epoch 2) -- exactly
 -- k3_lease_expiry.sql's setup, but the two publishes below run as real
 -- concurrent sessions instead of two sequential calls in one session.
+-- Claimed by helix_worker itself: a lease is the claiming role's (0.3.0).
+SET ROLE helix_worker;
 SELECT j.* FROM helix_ai.claim_job('embed-v1:cc-publish-rev') AS j \gset
+RESET ROLE;
 INSERT INTO public.cc_handoff (key, value) VALUES
     ('job_id', :'job_id'),
     ('digest', :'source_digest'),
@@ -32,5 +35,7 @@ INSERT INTO public.cc_handoff (key, value) VALUES
     ('old_epoch', :lease_epoch::text);
 
 UPDATE helix_ai.job SET deadline = now() - interval '1 second' WHERE job_id = :'job_id';
+SET ROLE helix_worker;
 SELECT lease_epoch AS new_epoch FROM helix_ai.claim_job('embed-v1:cc-publish-rev') \gset
+RESET ROLE;
 INSERT INTO public.cc_handoff (key, value) VALUES ('new_epoch', :new_epoch::text);

@@ -52,9 +52,10 @@ A row key has at most one open job.
 - **`request_refresh`.** If no worker has claimed the open job yet, `request_refresh` returns it. Otherwise it replaces the job with a fresh one.
 - **The worker's job was closed.** If the job closed because its row changed, the worker gets `stale_source` from `get_job_input` and `publish_result`. If the row was deleted, it gets `tombstoned`.
 - **`publish_result` refuses a result.** The job is closed and not claimed again. Calling `publish_result` again for it gives the same outcome. If the row still needs a value, it gets a new job for its current content and for the registration's current model and pipeline.
-- **The lease expires.** A worker whose lease has expired can no longer read the input, publish or call `fail_job`.
-- **`fail_job`.** It records the worker's error, ends the lease, and makes the job claimable again after `p_retry_after_seconds` (0 to 86400). It returns false if the caller does not hold the lease.
-- **Attempts run out.** `claim_job` dead-letters a job once its attempts exceed `p_max_attempts`, clamped to 1 to 100. `p_lease_seconds` is clamped to 1 to 3600.
+- **Who holds a lease.** A lease belongs to the role that called `claim_job`, at the epoch it returned, until its deadline. Only that role can read the input, publish or call `fail_job` with it. Workers that connect as the same role can use each other's leases; give workers that must not do so separate roles.
+- **The lease expires.** A worker whose lease has expired can no longer read the input, publish or call `fail_job`. The deadline is compared with the real time when the call runs, after any lock it waited for, not with the start of its transaction.
+- **`fail_job`.** It records the worker's error, ends the lease, and makes the job claimable again after `p_retry_after_seconds` (0 to 86400). The epoch it ends is nobody's: the next lease starts when `claim_job` hands the job out again. It returns false if the caller does not hold the lease.
+- **Attempts run out.** `claim_job` dead-letters a job once its attempts exceed `p_max_attempts`, clamped to 1 to 100, and goes on to the next claimable job; it returns NULL only when there is none. `p_lease_seconds` is clamped to 1 to 3600.
 - **Cleanup.** `purge_jobs` deletes jobs that were closed (published, superseded, refused or dead-lettered) longer ago than `p_older_than`. Schedule it yourself.
 
 `job.closed_reason` records why a job closed: `done`, `superseded`, `tombstoned`, `dead_lettered`, or the outcome `publish_result` refused it with. `job.last_error` holds the error the worker last reported with `fail_job`.
@@ -66,7 +67,7 @@ A row key has at most one open job.
 | Outcome | Meaning |
 |---|---|
 | `ok` | stored as `ready` |
-| `stale_lease` | the caller's lease expired or another worker holds the job |
+| `stale_lease` | the caller does not hold a live lease at that epoch: it expired, the job was handed back or claimed again, or another role claimed it |
 | `stale_source` | the row changed since the job was issued |
 | `model_mismatch` | the registration's model differs from the expected one |
 | `pipeline_mismatch` | the registration's pipeline differs from the expected one |
