@@ -28,7 +28,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
     echo '-- complain if script is sourced in psql, rather than via CREATE EXTENSION'
-    echo '\echo Use "CREATE EXTENSION helix" to load this file. \quit'
+    printf '%s\n' '\echo Use "CREATE EXTENSION helix" to load this file. \quit'
     echo "$note"
     for f in sql/src/[0-9]*.sql; do
         echo
@@ -37,7 +37,7 @@ trap 'rm -rf "$tmp"' EXIT
 } > "$tmp/install.sql"
 {
     echo '-- complain if script is sourced in psql, rather than via ALTER EXTENSION'
-    echo "\\echo Use \"ALTER EXTENSION helix UPDATE TO '$v'\" to load this file. \\quit"
+    printf '%s\n' "\\echo Use \"ALTER EXTENSION helix UPDATE TO '$v'\" to load this file. \\quit"
     echo "$note"
     echo; cat "$pre"
     for f in sql/src/[0-9]*.sql; do
