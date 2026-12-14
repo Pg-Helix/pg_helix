@@ -9,3 +9,24 @@
 ALTER TABLE helix_ai.job ADD COLUMN available_at timestamptz, ADD COLUMN leased_by oid;
 UPDATE helix_ai.job SET available_at = deadline, deadline = NULL
 WHERE completed_at IS NULL AND NOT dead_letter AND deadline IS NOT NULL;
+
+-- Backfill walks a table in key order from where it stopped (0.3.0).
+ALTER TABLE helix_ai.source ADD COLUMN backfill_after jsonb;
+
+-- backfill takes p_restart (0.3.0): a new signature, created with the
+-- default privileges (EXECUTE for PUBLIC). Privileges changed on the old
+-- one are not carried over (made here, they would count as the extension's
+-- own, and pg_dump would leave them out): say so.
+DO $$
+DECLARE
+    f regprocedure := 'helix_ai.backfill(bigint, integer)';
+BEGIN
+    -- The default: EXECUTE for PUBLIC, and no one else besides the owner.
+    IF NOT pg_catalog.has_function_privilege('public', f, 'EXECUTE')
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p, pg_catalog.aclexplode(p.proacl) a
+                  WHERE p.oid = f AND a.grantee NOT IN (0, p.proowner)) THEN
+        RAISE WARNING 'helix upgrade: privileges on helix_ai.backfill were changed (%); backfill(bigint, integer, boolean) has the default ones: make your GRANT or REVOKE again',
+            (SELECT p.proacl FROM pg_catalog.pg_proc p WHERE p.oid = f);
+    END IF;
+END $$;
+DROP FUNCTION helix_ai.backfill(bigint, integer);

@@ -6,7 +6,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 |---|---|---|
 | `register_source(p_schema name, p_table name, p_model_id text, p_model_revision text, p_pipeline_version text, p_dims integer DEFAULT NULL, p_metric text DEFAULT NULL, p_columns name[] DEFAULT NULL)` | `bigint` (source id) | PUBLIC; needs TRIGGER on the table |
 | `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
-| `backfill(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table |
+| `backfill(p_source_id bigint, p_batch integer DEFAULT 1000, p_restart boolean DEFAULT false)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table |
 | `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
 | `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
 | `fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)` | `boolean` | granted roles (`helix_worker`) |
@@ -34,7 +34,9 @@ Views:
 - the row has no value yet, or
 - its value was marked `deleted` while the row was away, for example in a detached partition that was attached again.
 
-Call `backfill` until it returns 0. Rows written meanwhile are queued by the capture trigger and skipped. Each call walks past the rows already queued again, one index probe each, so on a large table use a large batch.
+Call `backfill` until it returns 0. It walks the table in key order, and each call goes on from the key where the last one stopped, so a call that queues rows costs about the same at any point of a large table; a call that meets only rows already queued walks on until it queues one or reaches the end. Once the walk reaches the end, calls return 0 at once. A new walk starts when a partition that has rows is attached, or with `backfill(source_id, batch, p_restart => true)`, for example after loading rows with no trigger firing (`session_replication_role = replica`).
+
+Each row is queued the way `request_refresh` queues it: `backfill` takes the row's value lock, then reads the row again. A row that a concurrent transaction deleted is not queued, and its deleted value is never set back to pending. A row it changed is queued for its committed content. Rows written meanwhile are queued by the capture trigger and skipped.
 
 ## Keys
 

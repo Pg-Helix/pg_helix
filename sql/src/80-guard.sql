@@ -10,10 +10,12 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
 DECLARE
-    v_part  regclass;
-    v_rows  boolean;
-    v_id    bigint;
-    v_count bigint;
+    v_part   regclass;
+    v_rows   boolean;
+    v_id     bigint;
+    v_count  bigint;
+    v_src    record;
+    v_tenant text := current_setting('helix.tenant', true);
 BEGIN
     IF EXISTS (SELECT 1 FROM helix_ai.partition p
                WHERE p.root = p_root
@@ -53,6 +55,13 @@ BEGIN
             v_rows := true;
         END;
         IF v_rows THEN
+            -- Its rows are behind any backfill walk already done: start a new one.
+            FOR v_src IN SELECT src.id, src.tenant FROM helix_ai.source src
+                         WHERE to_regclass(format('%I.%I', src.schema_name, src.table_name)) = p_root LOOP
+                PERFORM set_config('helix.tenant', v_src.tenant, true);
+                UPDATE helix_ai.source SET backfill_after = NULL WHERE id = v_src.id;
+            END LOOP;
+            PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
             RAISE WARNING 'helix: rows already in partition % were not queued', v_part
                 USING HINT = format('Call helix_ai.backfill() for %s (as a member of its tenant) until it returns 0.', p_root);
         END IF;

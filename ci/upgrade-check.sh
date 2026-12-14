@@ -80,11 +80,14 @@ echo "upgrade refusal ok: unsupported key type stops 0.1.0 -> $to"
 dropdb --if-exists helix_up_acl
 createdb helix_up_acl
 $PSQL -d helix_up_acl -c "CREATE EXTENSION helix VERSION '0.2.0'" -f sql/helix_post_install_ownership.sql \
+    -c "REVOKE EXECUTE ON FUNCTION helix_ai.request_refresh(bigint, jsonb) FROM PUBLIC" \
     -c "REVOKE EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer) FROM PUBLIC" \
-    -c "ALTER EXTENSION helix UPDATE TO '$to'" > /dev/null
-acl=$($PSQL -d helix_up_acl -XAtc "SELECT has_function_privilege('public', 'helix_ai.backfill(bigint, integer)', 'EXECUTE')")
+    -c "ALTER EXTENSION helix UPDATE TO '$to'" > /dev/null 2> "$out/acl.txt"
+grep -q 'privileges on helix_ai.backfill were changed' "$out/acl.txt" \
+    || { cat "$out/acl.txt"; echo "upgrade privilege check FAILED: no warning that backfill's changed privileges were not kept"; exit 1; }
+acl=$($PSQL -d helix_up_acl -XAtc "SELECT has_function_privilege('public', 'helix_ai.request_refresh(bigint, jsonb)', 'EXECUTE')")
 dropdb helix_up_acl
-[ "$acl" = f ] || { echo "upgrade privilege check FAILED: the upgrade granted EXECUTE on backfill to PUBLIC again"; exit 1; }
+[ "$acl" = f ] || { echo "upgrade privilege check FAILED: the upgrade granted EXECUTE on request_refresh to PUBLIC again"; exit 1; }
 echo "upgrade privileges ok: a revoked grant stays revoked through 0.2.0 -> $to"
 
 # A 0.2.0 job waiting to be retried (fail_job) keeps its retry time as

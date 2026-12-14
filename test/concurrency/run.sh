@@ -68,4 +68,20 @@ cc_run_scenario \
     setup_lease_wait.sql session_lw_holder.sql session_lw_worker.sql check_lease_wait.sql \
     || fail=1
 
+for w in delete update reinsert; do
+    check=check_backfill_live.sql
+    [ "$w" = delete ] && check=check_backfill_delete.sql
+    cc_run_scenario \
+        "backfill vs a concurrent $w of the row it read: no stale value revived or queued" \
+        "helix_cc_bf_${w}_$RUN_ID" \
+        setup_backfill_race.sql "session_bf_$w.sql" session_bf_call.sql "$check" \
+        || fail=1
+done
+
+cc_run_scenario \
+    "backfill vs a concurrent DETACH PARTITION: rows that left are not queued" \
+    "helix_cc_bf_detach_$RUN_ID" \
+    setup_backfill_detach.sql session_bf_detach.sql session_bf_call.sql check_backfill_detach.sql \
+    || fail=1
+
 exit $fail

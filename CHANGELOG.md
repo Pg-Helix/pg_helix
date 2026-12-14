@@ -8,6 +8,7 @@
 
 ### Changed
 
+- `backfill` walks the table in key order from where the last call stopped (new column `helix_ai.source.backfill_after`), so each call costs about the same however much is already queued (0.2.0 re-walked the queued rows and held all their keys in memory). In one measurement, 10,000-row calls took 1.6 s at 100,000 rows and 1.9 s at 5,000,000 rows, and a full backfill of 1,000,000 rows took 173 s instead of 445 s. A call that meets only rows already queued walks on until it queues one or reaches the end (the first call after a new walk starts on a large table that is mostly queued). Once the walk is done, calls return 0 at once; a new walk starts when a partition that has rows is attached, or with the new parameter `p_restart => true`.
 - A lease belongs to the role that claimed the job: another role, even one granted the same tenant and model, can no longer read the input, publish or fail it. `helix_ai.job` has two new columns: `leased_by` (that role) and `available_at` (when a job handed back with `fail_job` may be claimed again). `deadline` is now only a lease's end.
 - `claim_job` goes on to the next job after dead-lettering one; it returns NULL only when there is nothing to claim (0.2.0 returned NULL, so a worker that stops on NULL stopped early).
 - The install and upgrade scripts are now built from modules in `sql/src/` (`make sql`); CI fails if the committed scripts are out of date. No change in behaviour.
@@ -16,9 +17,11 @@
 
 - After `fail_job`, the next lease epoch, which no worker had claimed, could publish, read the input and fail the job until the retry time: `fail_job` had moved the deadline to the retry time. Epochs are sequential, so the worker that had just failed could publish at epoch + 1. (`k13_lease_state`)
 - A lease was checked against `now()`, the start of the caller's transaction, so a `publish_result` that started inside its lease and got its locks after the lease ran out was accepted. Leases are now checked against the real time after the locks. (concurrency "publish_result that waits on a lock past its lease")
+- `backfill` could set the value of a row deleted while it ran back to `pending`, with a job for a row that no longer existed. It read the row in its scan's snapshot and then revived the deleted value. Each row is now queued after taking its value lock and reading it again, as `request_refresh` does. (concurrency "backfill vs a concurrent delete of the row it read")
 
 ### Upgrade notes (from 0.2.0)
 
+- `backfill` has a new signature (an added last parameter, `p_restart`); calls without it work as before. The function is dropped and created again with its default privileges (`EXECUTE` for PUBLIC), so `GRANT`s or `REVOKE`s you made on it yourself must be made again.
 - Leases held while upgrading end: their workers get `stale_lease`, and the jobs can be claimed again once the old deadline passes.
 - The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.
 
