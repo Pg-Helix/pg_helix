@@ -159,6 +159,13 @@ cc_run_scenario() {
     fi
 
     if $PSQL -f "$dir/$check" > /tmp/concurrency_check.out 2>&1; then
+        # Whatever the sessions did, helix's own invariants must still hold (0.3.0).
+        bad=$($PSQL -tAc "SELECT string_agg(format('%s %s: %s', source_id, source_key, problem), '; ') FROM helix_ai.check_consistency()" 2>&1)
+        if [ -n "$bad" ]; then
+            echo "FAIL: $name (check_consistency: $bad)"
+            dropdb --if-exists --force "$db"
+            return 1
+        fi
         echo "ok: $name"
         dropdb --if-exists --force "$db"
         return 0

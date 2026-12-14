@@ -296,6 +296,29 @@ AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text 
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
 
+-- _reads_all_rows (0.3.0): can the current user read every row of p_relid?
+-- Rows it cannot read would look gone. It needs USAGE on the schema,
+-- SELECT, and row-level security not to apply: off on the table (the
+-- policies of the table queried, not of its partitions, apply), or the
+-- user bypasses it (a superuser, BYPASSRLS, or the table's owner when row
+-- security is not forced).
+CREATE FUNCTION helix_ai._reads_all_rows(p_relid oid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(bool_and(
+               pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+               AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+               AND (NOT c.relrowsecurity OR r.rolsuper OR r.rolbypassrls
+                    OR (NOT c.relforcerowsecurity AND pg_catalog.pg_has_role(r.oid, c.relowner, 'USAGE')))), false)
+    FROM pg_catalog.pg_class c, pg_catalog.pg_roles r
+    WHERE c.oid = p_relid AND r.rolname = current_user
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
+
 -- _is_member: may the session's role (see _caller) act for p_tenant?
 -- SECURITY DEFINER so the RLS policies below can call it for any role
 -- without that role reading tenant_member.
@@ -1736,6 +1759,88 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai.check_install() FROM PUBLIC;
 
+-- check_consistency (0.3.0): values and jobs that break helix's own
+-- invariants, one row per problem; no rows means none found. Every
+-- registration (or only p_source_id) whose table exists is checked:
+--   a pending or stale value with no open job (nothing would ever compute it),
+--   an open job with no value, for a deleted value, or for another digest or
+--   generation than its value has,
+--   a value whose row is no longer in the table,
+--   a ready value computed from other content than the row has now,
+--   a ready value that does not fit the registration's dims.
+-- It reads every value and row of each table checked. Not granted to
+-- PUBLIC: the extension owner and superusers run it. A table whose rows
+-- the caller cannot all read is reported, not checked.
+CREATE FUNCTION helix_ai.check_consistency(p_source_id bigint DEFAULT NULL)
+RETURNS TABLE (source_id bigint, source_key jsonb, problem text)
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+DECLARE
+    s        helix_ai.source%ROWTYPE;
+    v_relid  regclass;
+    v_tenant text := current_setting('helix.tenant', true);
+BEGIN
+    FOR s IN SELECT * FROM helix_ai.source src WHERE p_source_id IS NULL OR src.id = p_source_id ORDER BY src.id LOOP
+        -- Not to_regclass: it raises if the caller lacks USAGE on the schema.
+        SELECT c.oid INTO v_relid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = s.schema_name AND c.relname = s.table_name AND c.relkind IN ('r', 'p');
+        CONTINUE WHEN v_relid IS NULL;  -- check_install reports it
+        -- derived_value's row-level security: act as the registration's tenant.
+        PERFORM set_config('helix.tenant', s.tenant, true);
+
+        RETURN QUERY
+        SELECT dv.source_id, dv.source_key, format('%s value has no open job', dv.status)
+        FROM helix_ai.derived_value dv
+        WHERE dv.source_id = s.id AND dv.status IN ('pending', 'stale')
+          AND NOT EXISTS (SELECT 1 FROM helix_ai.job j
+                          WHERE j.source_id = s.id AND j.source_key = dv.source_key
+                            AND j.completed_at IS NULL AND NOT j.dead_letter);
+
+        RETURN QUERY
+        SELECT j.source_id, j.source_key,
+               CASE WHEN dv.status IS NULL THEN 'open job has no value'
+                    WHEN dv.status = 'deleted' THEN 'open job for a deleted value'
+                    ELSE 'open job is for another digest or generation than its value' END
+        FROM helix_ai.job j
+        LEFT JOIN helix_ai.derived_value dv ON dv.source_id = j.source_id AND dv.source_key_text = j.source_key::text
+        WHERE j.source_id = s.id AND j.completed_at IS NULL AND NOT j.dead_letter
+          AND (dv.status IS NULL OR dv.status = 'deleted'
+               OR dv.source_digest IS DISTINCT FROM j.source_digest OR dv.generation <> j.source_generation);
+
+        IF s.dims IS NOT NULL THEN
+            RETURN QUERY
+            SELECT dv.source_id, dv.source_key, format('ready value is not a JSON array of %s numbers', s.dims)
+            FROM helix_ai.derived_value dv
+            WHERE dv.source_id = s.id AND dv.status = 'ready'
+              AND NOT coalesce(jsonb_typeof(dv.value) = 'array' AND jsonb_array_length(dv.value) = s.dims
+                               AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dv.value) AS e WHERE jsonb_typeof(e) <> 'number'), false);
+        END IF;
+
+        -- Against the table's rows: only if the caller can read them all.
+        IF NOT helix_ai._reads_all_rows(v_relid) THEN
+            RETURN QUERY SELECT s.id, NULL::jsonb, format('rows of %s not checked: %s cannot read all of them', v_relid, current_user);
+            CONTINUE;
+        END IF;
+        RETURN QUERY EXECUTE format(
+            'SELECT dv.source_id, dv.source_key,
+                    CASE WHEN t.k IS NULL THEN ''value for a row that is no longer in the table''
+                         ELSE ''ready value was computed from other content than the row has'' END
+             FROM helix_ai.derived_value dv
+             LEFT JOIN (SELECT (%s)::text AS k, %s AS d FROM %s AS t) AS t ON t.k = dv.source_key_text
+             WHERE dv.source_id = $1 AND dv.status <> ''deleted''
+               AND (t.k IS NULL OR (dv.status = ''ready'' AND dv.source_digest IS DISTINCT FROM t.d))',
+            helix_ai._source_key_expr(v_relid, s.key_columns, 't'),
+            helix_ai._digest_sql(s.key_columns, s.tracked_columns, v_relid, 't'),
+            v_relid)
+        USING s.id;
+    END LOOP;
+    PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.check_consistency(bigint) FROM PUBLIC;
+
 -- purge_jobs (0.2.0): deletes jobs closed (published, superseded, refused
 -- or dead-lettered) longer than p_older_than ago. Not granted to anyone:
 -- the owner, or a scheduled job it sets up, runs it.
@@ -1841,9 +1946,7 @@ BEGIN
         RETURN 0;
     END IF;
     -- Rows hidden from helix_owner would look gone: then mark nothing.
-    IF NOT pg_catalog.has_table_privilege(v_relid, 'SELECT')
-       OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
-                  AND c.relrowsecurity AND c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)) THEN
+    IF NOT helix_ai._reads_all_rows(v_relid) THEN
         RAISE WARNING 'helix: values of % whose rows may have left it were not checked: helix_owner cannot read all of its rows', v_relid
             USING HINT = 'Mark them deleted by hand, or grant helix_owner SELECT (and a row-level security policy that sees every row).';
         RETURN 0;

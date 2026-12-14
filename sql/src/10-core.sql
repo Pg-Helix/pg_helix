@@ -85,3 +85,26 @@ SET search_path = pg_catalog, pg_temp
 AS $$ SELECT CASE WHEN current_setting('role') = 'none' THEN session_user::text ELSE current_setting('role') END $$;
 
 REVOKE ALL ON FUNCTION helix_ai._caller() FROM PUBLIC;
+
+-- _reads_all_rows (0.3.0): can the current user read every row of p_relid?
+-- Rows it cannot read would look gone. It needs USAGE on the schema,
+-- SELECT, and row-level security not to apply: off on the table (the
+-- policies of the table queried, not of its partitions, apply), or the
+-- user bypasses it (a superuser, BYPASSRLS, or the table's owner when row
+-- security is not forced).
+CREATE OR REPLACE FUNCTION helix_ai._reads_all_rows(p_relid oid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(bool_and(
+               pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+               AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+               AND (NOT c.relrowsecurity OR r.rolsuper OR r.rolbypassrls
+                    OR (NOT c.relforcerowsecurity AND pg_catalog.pg_has_role(r.oid, c.relowner, 'USAGE')))), false)
+    FROM pg_catalog.pg_class c, pg_catalog.pg_roles r
+    WHERE c.oid = p_relid AND r.rolname = current_user
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
