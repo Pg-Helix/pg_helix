@@ -76,6 +76,7 @@ The script refuses a `helix_owner` that is a superuser or has `BYPASSRLS`, becau
 - the owner's flags;
 - `helix_ai` objects owned by another role;
 - internal functions executable by `PUBLIC`;
+- `tenant_member` and `worker_grant` rows with no member, which admit every role;
 - registered tables that are gone, or whose `helix_ai_capture` or `helix_ai_no_truncate` trigger is missing, disabled or calls another function.
 
 ## Tenants
@@ -154,12 +155,28 @@ Other changes, such as adding a column, work as usual. Dropping a registered tab
 
 CI checks the whole round trip in [`ci/install-check.sh`](../ci/install-check.sh).
 
-## Upgrading from 0.1.0
+## Upgrading
 
 ```sql
-ALTER EXTENSION helix UPDATE TO '0.2.0';
+ALTER EXTENSION helix UPDATE;
 ```
 
-Run it as a superuser while nothing writes to registered tables. Then run the post-install ownership script again.
+Run it as a superuser while nothing writes to registered tables. Then run the post-install ownership script again, and read the [upgrade notes](../CHANGELOG.md) of each version you upgrade across.
 
-The upgrade re-encodes stored keys and repairs 0.1.0's data. It also adds a NULL tenant member for each tenant that has registrations, and a worker grant for every role, tenant and model, so nothing stops working. It prints a `WARNING` for each of these: replace them with your own roles. Details are in the [upgrade notes](../CHANGELOG.md#upgrade-notes-from-010).
+- **From 0.1.0.** Stored keys are re-encoded and 0.1.0's data repaired. A `ready` value stays ready only if it can be shown to be for the row as it is now (and, with `dims`, to be that many numbers); any other becomes `stale` and is computed again. The upgrade also adds a tenant member with no member for each tenant that has registrations, and a worker grant with no member, tenant or model, so nothing stops working. It prints a `WARNING` for each.
+- **From 0.2.0.** Values left waiting with no job, and `ready` values that do not fit `dims`, get a job (`WARNING`).
+
+Then replace the rows that admit every role with your own roles, tenant by tenant. For example, for tenant `acme`:
+
+```sql
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('acme', 'acme_app');
+DELETE FROM helix_ai.tenant_member WHERE tenant = 'acme' AND member IS NULL;
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('acme_worker', 'acme', NULL);
+```
+
+Once every tenant's workers have their grants, delete the grant that admits every role, and check:
+
+```sql
+DELETE FROM helix_ai.worker_grant WHERE member IS NULL;
+SELECT * FROM helix_ai.check_install();  -- lists any such row left
+```

@@ -1366,6 +1366,16 @@ GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer) TO PUBLIC;
 --     (ready > stale > pending > failed > deleted), with the group's
 --     highest generation; a 'ready' value merged with a pending, stale or
 --     failed change becomes 'stale', so the change is processed.
+--   - A 'ready' value stays ready only if it can be shown to be for the
+--     row as it is now (0.3.0 package): its stored 0.1.0 digest equals
+--     md5 of the row's text as 0.1.0 computed it (here in the canonical
+--     settings), and, for a registration with dims, it is a JSON array of
+--     that many numbers. 0.1.0 could store a value for older content (a
+--     refresh racing a write) or any value at all; such a value, or one
+--     that cannot be checked, becomes 'stale' and is computed again. 0.1.0
+--     hashed a row's text in the writer's settings, so a row whose text
+--     depends on them (timestamptz, interval, money, ... in another
+--     TimeZone or style than the canonical one) cannot be checked.
 --   - A key with no row becomes 'deleted' (value cleared); a live key gets
 --     the row's canonical digest; 'deleted' with a live row becomes
 --     'pending' with a new generation, as on any reactivation.
@@ -1453,14 +1463,19 @@ BEGIN
         FOR r IN EXECUTE format(
             'WITH m AS (
                  SELECT dv.source_key AS old_key, dv.status, dv.generation,
-                        CASE WHEN %s THEN %s END AS new_key
+                        CASE WHEN %s THEN %s END AS new_key,
+                        dv.source_digest AS old_digest,
+                        $3::integer IS NULL
+                        OR coalesce(jsonb_typeof(dv.value) = ''array'' AND jsonb_array_length(dv.value) = $3
+                                    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dv.value) AS e WHERE jsonb_typeof(e) <> ''number''), false) AS fits
                  FROM helix_ai.derived_value dv WHERE dv.source_id = $1)
              SELECT m.old_key, m.new_key, m.status, cur.k AS row_key, cur.d AS cur_digest, cur.k IS NOT NULL AS live,
+                    m.old_digest IS NOT DISTINCT FROM cur.d01 AND m.fits AS verified,
                     row_number() OVER w AS rn, max(m.generation) OVER w AS max_gen,
                     bool_or(m.status IN (''pending'', ''stale'', ''failed'')) OVER w AS group_open
              FROM m
              LEFT JOIN LATERAL (
-                 SELECT helix_ai._row_key_jsonb($2, t) AS k, helix_ai._row_digest(t) AS d
+                 SELECT helix_ai._row_key_jsonb($2, t) AS k, helix_ai._row_digest(t) AS d, md5(t::text) AS d01
                  FROM %I.%I AS t WHERE m.new_key IS NOT NULL AND %s) AS cur ON true
              WINDOW w AS (PARTITION BY coalesce(cur.k, m.new_key, m.old_key)
                           ORDER BY CASE m.status WHEN ''ready'' THEN 1 WHEN ''stale'' THEN 2 WHEN ''pending'' THEN 3
@@ -1468,7 +1483,7 @@ BEGIN
                           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
              ORDER BY rn DESC',
             v_valid, v_canon, s.schema_name, s.table_name, v_conds)
-        USING s.id, s.key_columns
+        USING s.id, s.key_columns, s.dims
         LOOP
             -- A stored value whose key no longer finds a row is either a
             -- row that is really gone or a key that was misread; the two
@@ -1482,7 +1497,7 @@ BEGIN
                 SET source_key    = coalesce(r.row_key, r.new_key),
                     status        = CASE WHEN NOT r.live THEN 'deleted'
                                          WHEN r.status = 'deleted' THEN 'pending'
-                                         WHEN r.status = 'ready' AND r.group_open THEN 'stale'
+                                         WHEN r.status = 'ready' AND (r.group_open OR NOT r.verified) THEN 'stale'
                                          ELSE r.status END,
                     value         = CASE WHEN r.live THEN value END,
                     source_digest = CASE WHEN r.live THEN r.cur_digest END,
@@ -1639,7 +1654,7 @@ BEGIN
     FOR v_bad IN
         SELECT format('source %s (%I.%I, dims %s): %s', s.id, s.schema_name, s.table_name, s.dims, count(*)) AS line
         FROM helix_ai.source s JOIN helix_ai.derived_value dv ON dv.source_id = s.id
-        WHERE s.dims IS NOT NULL AND dv.status = 'ready'
+        WHERE s.dims IS NOT NULL AND dv.value IS NOT NULL
           AND NOT coalesce(jsonb_typeof(dv.value) = 'array' AND jsonb_array_length(dv.value) = s.dims
                            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dv.value) AS e WHERE jsonb_typeof(e) <> 'number'), false)
         GROUP BY s.id ORDER BY s.id

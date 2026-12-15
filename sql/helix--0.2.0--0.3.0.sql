@@ -1724,6 +1724,16 @@ AS $$
     SELECT format('registered table %I.%I (source %s) no longer exists', r.schema_name, r.table_name, r.id)
     FROM registered r WHERE r.relid IS NULL
     UNION ALL
+    -- Rows that admit every role (0.3.0): an upgrade from 0.1.0 adds them so
+    -- that nothing stops working; they should be replaced.
+    SELECT format('tenant %L admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row', m.tenant)
+    FROM helix_ai.tenant_member m WHERE m.member IS NULL
+    UNION ALL
+    SELECT format('every role may work the jobs of %s %s (a helix_ai.worker_grant row with no member): grant your worker roles, then delete that row',
+                  CASE WHEN g.tenant IS NULL THEN 'every tenant' ELSE format('tenant %L', g.tenant) END,
+                  CASE WHEN g.target_model IS NULL THEN 'for every model' ELSE format('for model %L', g.target_model) END)
+    FROM helix_ai.worker_grant g WHERE g.member IS NULL
+    UNION ALL
     SELECT format('tenant %L has registrations but no members: no role may act for it (helix_ai.tenant_member)', r.tenant)
     FROM (SELECT DISTINCT tenant FROM registered) r
     WHERE NOT EXISTS (SELECT 1 FROM helix_ai.tenant_member m WHERE m.tenant = r.tenant)
@@ -2220,4 +2230,52 @@ BEGIN
              WHERE p.proowner <> v_owner LOOP
         EXECUTE format('ALTER FUNCTION %s OWNER TO %I', f, pg_catalog.pg_get_userbyid(v_owner));
     END LOOP;
+END $$;
+
+-- Values that 0.3.0 would not have left as they are. Runs as the
+-- superuser running ALTER EXTENSION, so it reads every row.
+--   - A 'ready' value that does not fit its registration's dims (stored by
+--     0.1.0, which took any value; the 0.1.0 -> 0.2.0 upgrade only warned)
+--     becomes 'stale' and is computed again.
+--   - A value left pending or stale with no open job (0.2.0 could leave
+--     one when it dead-lettered a job) gets one: requeue_waiting.
+DO $$
+DECLARE
+    s       helix_ai.source%ROWTYPE;
+    v_fixed integer;
+    v_one   bigint;
+    v_bad   bigint;
+    v_total bigint := 0;
+BEGIN
+    FOR s IN SELECT * FROM helix_ai.source ORDER BY id LOOP
+        BEGIN
+            IF s.dims IS NOT NULL THEN
+                UPDATE helix_ai.derived_value dv SET status = 'stale'
+                WHERE dv.source_id = s.id AND dv.status = 'ready'
+                  AND NOT coalesce(jsonb_typeof(dv.value) = 'array' AND jsonb_array_length(dv.value) = s.dims
+                                   AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dv.value) AS e WHERE jsonb_typeof(e) <> 'number'), false);
+                GET DIAGNOSTICS v_bad = ROW_COUNT;
+                IF v_bad > 0 THEN
+                    RAISE WARNING 'helix upgrade: source % (%.%, dims %): % ready value(s) are not a JSON array of dims numbers; they will be computed again',
+                        s.id, s.schema_name, s.table_name, s.dims, v_bad
+                        USING HINT = 'Make the worker publish an array of exactly dims numbers, or its jobs will be dead-lettered.';
+                END IF;
+            END IF;
+            v_one := 0;
+            IF to_regclass(format('%I.%I', s.schema_name, s.table_name)) IS NOT NULL THEN
+                LOOP
+                    v_fixed := helix_ai.requeue_waiting(s.id, 100000);
+                    v_one := v_one + v_fixed;
+                    EXIT WHEN v_fixed = 0;
+                END LOOP;
+            END IF;
+            v_total := v_total + v_one;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'helix upgrade: source % (%.%): values waiting with no job not requeued: %', s.id, s.schema_name, s.table_name, SQLERRM
+                USING HINT = 'Fix the cause, then run SELECT helix_ai.requeue_waiting(<id>) as the extension owner until it returns 0.';
+        END;
+    END LOOP;
+    IF v_total > 0 THEN
+        RAISE WARNING 'helix upgrade: % value(s) that were waiting with no job (or did not fit dims) were queued again', v_total;
+    END IF;
 END $$;

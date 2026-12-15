@@ -56,6 +56,16 @@ AS $$
     SELECT format('registered table %I.%I (source %s) no longer exists', r.schema_name, r.table_name, r.id)
     FROM registered r WHERE r.relid IS NULL
     UNION ALL
+    -- Rows that admit every role (0.3.0): an upgrade from 0.1.0 adds them so
+    -- that nothing stops working; they should be replaced.
+    SELECT format('tenant %L admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row', m.tenant)
+    FROM helix_ai.tenant_member m WHERE m.member IS NULL
+    UNION ALL
+    SELECT format('every role may work the jobs of %s %s (a helix_ai.worker_grant row with no member): grant your worker roles, then delete that row',
+                  CASE WHEN g.tenant IS NULL THEN 'every tenant' ELSE format('tenant %L', g.tenant) END,
+                  CASE WHEN g.target_model IS NULL THEN 'for every model' ELSE format('for model %L', g.target_model) END)
+    FROM helix_ai.worker_grant g WHERE g.member IS NULL
+    UNION ALL
     SELECT format('tenant %L has registrations but no members: no role may act for it (helix_ai.tenant_member)', r.tenant)
     FROM (SELECT DISTINCT tenant FROM registered) r
     WHERE NOT EXISTS (SELECT 1 FROM helix_ai.tenant_member m WHERE m.tenant = r.tenant)

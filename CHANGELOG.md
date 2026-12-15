@@ -5,6 +5,7 @@
 ### Added
 
 - `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.
+- `check_install()` reports `tenant_member` and `worker_grant` rows with no member, which admit every role (an upgrade from 0.1.0 adds them so that nothing stops working). `docs/setup.md` shows how to replace them.
 - `helix_ai.requeue_waiting(source_id, batch)` gives each value left `pending` or `stale` with no open job a job for its row as it is now, or marks it deleted if its row is gone. It is owner-only and reads all of the registration's values.
 
 ### Changed
@@ -24,9 +25,12 @@
 
 - `claim_job` dead-lettered a job even when another transaction held its value's lock (it skipped the value so the two could not deadlock), and the value stayed `pending` with no job, never to be computed. It now leaves such a job for a later claim. (concurrency "claim_job dead-lettering while another transaction holds the value's lock", `k15_dead_letter`)
 
+- Upgrading from 0.1.0 kept every `ready` value `ready`, with its digest recomputed from the row as it is now, though 0.1.0 could have stored it for older content (a refresh racing a write) or stored a value that does not fit `dims`. With this release's copy of the 0.1.0 -> 0.2.0 upgrade script, a `ready` value stays ready only if its stored 0.1.0 digest matches the row as it is now and it fits `dims`; any other becomes `stale` and gets a job. Only that script's data step changed. A row whose text depends on session settings (a `timestamptz`, `interval` or `money` column, say) cannot be checked against a digest 0.1.0 made in the writer's settings, so its value is computed again too. Installs already upgraded to 0.2.0 cannot be checked this way any more (0.2.0 replaced the digests): if you suspect such values, call `request_refresh` for their rows. (`ci/upgrade-data-before.sql`: `up_race`, `up_vec`)
+- Upgrading from 0.2.0 queues `ready` values that do not fit `dims` (stored by 0.1.0) and values left `pending` or `stale` with no job, with a `WARNING`. (`ci/upgrade-check.sh`: "upgrade repair")
+
 ### Upgrade notes (from 0.2.0)
 
-- Values 0.2.0 left `pending` or `stale` with no job stay so after the upgrade: run `SELECT * FROM helix_ai.check_consistency()`, then `helix_ai.requeue_waiting(source_id)` for each registration it names, until it returns 0.
+- The upgrade queues values 0.2.0 left `pending` or `stale` with no job, and `ready` values that do not fit `dims`, with a `WARNING` (it reads all of helix's values). Then check with `SELECT * FROM helix_ai.check_consistency()` (it reads every registered row).
 - `backfill` has a new signature (an added last parameter, `p_restart`); calls without it work as before. The function is dropped and created again with its default privileges (`EXECUTE` for PUBLIC), so `GRANT`s or `REVOKE`s you made on it yourself must be made again.
 - Leases held while upgrading end: their workers get `stale_lease`, and the jobs can be claimed again once the old deadline passes.
 - The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.

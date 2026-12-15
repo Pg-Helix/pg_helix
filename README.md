@@ -28,7 +28,7 @@ make install    # may need sudo
 
 Then, as a superuser, create the roles, run `CREATE EXTENSION helix`, and run the post-install ownership script. [`examples/setup.sql`](examples/setup.sql) does all of this. What each role needs is in [Setup](docs/setup.md).
 
-To upgrade from 0.1.0, run `ALTER EXTENSION helix UPDATE TO '0.2.0'`, then run the ownership script again. Read the [upgrade notes](CHANGELOG.md#upgrade-notes-from-010) first.
+To upgrade, run `ALTER EXTENSION helix UPDATE`, then run the ownership script again. Read [Upgrading](docs/setup.md#upgrading) and the [CHANGELOG](CHANGELOG.md) first.
 
 ## Use
 
