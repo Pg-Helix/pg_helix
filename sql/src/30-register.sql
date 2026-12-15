@@ -193,6 +193,13 @@ BEGIN
     IF v_tenant IS NULL THEN
         RAISE EXCEPTION 'helix: helix.tenant is not set for this session; register_source needs a tenant context';
     END IF;
+    -- Jobs, grants and claim_job name a model as model_id:model_revision:
+    -- with no ':' in model_id, that name means one model only (0.3.0; 'a:b'
+    -- revision 'c' and 'a' revision 'b:c' were the same 'a:b:c').
+    IF position(':' in p_model_id) > 0 THEN
+        RAISE EXCEPTION 'helix: p_model_id must not contain '':'' (got %)', quote_literal(p_model_id)
+            USING HINT = 'A model is named model_id:model_revision; a '':'' in the revision is fine.';
+    END IF;
 
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c
@@ -255,6 +262,10 @@ BEGIN
     -- One table, one tenant: <table>_ai shows one registration's values,
     -- which row-level security would hide from any other tenant. (0.1.0
     -- refused this only by failing to create the view a second time.)
+    -- Registrations of one table wait for each other here (0.3.0), so the
+    -- check sees one made at the same moment once it commits (an advisory
+    -- lock: helix_owner may not LOCK the table itself).
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('helix_ai.register_source'), (v_relid::bigint - 2147483648)::integer);
     IF EXISTS (SELECT 1 FROM helix_ai.source WHERE schema_name = p_schema AND table_name = p_table AND tenant <> v_tenant) THEN
         RAISE EXCEPTION 'helix: %.% is registered by another tenant: a table can be registered by one tenant only', p_schema, p_table;
     END IF;
@@ -311,7 +322,15 @@ BEGIN
     ELSIF NOT EXISTS (SELECT 1 FROM helix_ai.source
                       WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table AND id <> v_id) THEN
         -- First binding for this table in this tenant: it owns <table>_ai.
-        PERFORM helix_ai._create_enriched_view(v_id);
+        -- Another tenant's registration of it, committed after this
+        -- transaction's snapshot (REPEATABLE READ or SERIALIZABLE), made the
+        -- view first: a retry sees it and gets the one-tenant refusal.
+        BEGIN
+            PERFORM helix_ai._create_enriched_view(v_id);
+        EXCEPTION WHEN duplicate_table OR unique_violation THEN
+            RAISE EXCEPTION USING ERRCODE = 'serialization_failure',
+                MESSAGE = format('helix: %I.%I was registered at the same time by another transaction; retry', p_schema, p_table);
+        END;
     END IF;
 
     PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);

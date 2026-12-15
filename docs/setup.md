@@ -73,7 +73,10 @@ The script refuses a `helix_owner` that is a superuser or has `BYPASSRLS`, becau
 
 `SELECT * FROM helix_ai.check_install();` lists what is wrong with an install. Run it as a superuser or as `helix_owner`. It reports:
 
-- the owner's flags;
+- the owner's flags: superuser, `BYPASSRLS`, or able to log in;
+- roles that are members of the owner (they can act as it), and roles the owner is a member of (helix's functions run with their privileges);
+- helix's event triggers missing or disabled;
+- registered tables the owner has no `SELECT` or `TRIGGER` privilege on;
 - `helix_ai` objects owned by another role;
 - internal functions executable by `PUBLIC`;
 - `tenant_member` and `worker_grant` rows with no member, which admit every role;

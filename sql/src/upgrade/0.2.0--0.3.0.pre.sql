@@ -2,6 +2,20 @@
 -- objects, made before the functions below are replaced. ci/upgrade-check.sh
 -- fails if an upgraded install's catalog differs from a fresh install.
 
+-- A model is named model_id:model_revision; 0.3.0 refuses a ':' in
+-- model_id, which made that name ambiguous. Stop on such a registration.
+DO $$
+DECLARE
+    v_line text;
+BEGIN
+    SELECT string_agg(format('source %s (%I.%I, model %L)', id, schema_name, table_name, model_id), ', ' ORDER BY id) INTO v_line
+    FROM helix_ai.source WHERE position(':' in model_id) > 0;
+    IF v_line IS NOT NULL THEN
+        RAISE EXCEPTION 'helix upgrade: a model_id contains '':'', which makes model names ambiguous: %', v_line
+            USING HINT = 'Remove that registration first, as a superuser: DROP VIEW <schema>.<table>_ai (if it shows that registration), then DELETE FROM helix_ai.source WHERE id = <id> (its values and jobs go with it). Upgrade, then register the table again under a model_id without '':''.';
+    END IF;
+END $$;
+
 -- Leases (0.3.0): a job's retry time is kept apart from its lease's end,
 -- and a lease records the role holding it. 0.2.0 kept the retry time in
 -- deadline; open jobs become claimable at that time, and leases held while

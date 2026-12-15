@@ -59,6 +59,12 @@ ALTER TABLE public.revcheck_tracked ADD COLUMN lang text;
 SELECT helix_ai.register_source('public', 'revcheck_tracked', 'embed-v1', 'rev3', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS rev3_registered_after_column_add;
 DROP TABLE public.revcheck_tracked CASCADE;
 
+-- A model is named model_id:model_revision, so a ':' in model_id would
+-- make that name ambiguous ('a:b' revision 'c' and 'a' revision 'b:c'):
+-- refused (0.3.0). One in the revision is fine.
+SELECT helix_ai.register_source('public', 'revcheck', 'embed:v1', 'rev1', 'pipeline-v1', 4, 'cosine');
+SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev:4', 'pipeline-v1', 4, 'cosine') IS NOT NULL AS colon_in_revision;
+
 -- One table = one tenant's registration: a second tenant registering the
 -- same table fails loudly instead of repointing revcheck_ai at its own
 -- source (whose rows RLS would hide from the first tenant). Terse, so the

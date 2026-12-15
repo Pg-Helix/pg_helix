@@ -89,7 +89,7 @@ INSERT INTO public.k6_a_admin VALUES (1);
 SET ROLE k6_app;
 SELECT helix_ai.register_source('public', 'k6_a_admin', 'k6-model', 'rev2', 'pipeline-v1');
 ERROR:  helix: insufficient privilege on public.k6_a_admin to register it (TRIGGER privilege required)
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 36 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 43 at RAISE
 SELECT set_config('k6.admin_source_id', :'k6_admin_source_id', false) IS NOT NULL AS noted;
  noted 
 -------

@@ -9,7 +9,7 @@ STABLE
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     WITH owner AS (
-        SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls
+        SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls, r.rolcanlogin
         FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
         WHERE n.nspname = 'helix_ai'
     ),
@@ -32,6 +32,36 @@ AS $$
                   CASE WHEN o.rolname = 'helix_owner' THEN 'ALTER ROLE helix_owner NOSUPERUSER NOBYPASSRLS'
                        ELSE 'run helix_post_install_ownership.sql' END)
     FROM owner o WHERE o.rolsuper OR o.rolbypassrls
+    UNION ALL
+    -- 0.3.0: more about the owner. Logging in as it, or acting as it through
+    -- a membership, bypasses helix's tenant and worker checks; a role it is
+    -- a member of lends helix's functions its privileges.
+    SELECT format('helix_ai is owned by %s, which can log in: a session logged in as it passes every tenant and worker check; ALTER ROLE %s NOLOGIN', o.rolname, o.rolname)
+    FROM owner o WHERE o.rolcanlogin AND NOT o.rolsuper
+    UNION ALL
+    SELECT format('helix_ai''s owner %s has the privileges of %s: helix''s functions run with them too', o.rolname, r.rolname)
+    FROM owner o, pg_catalog.pg_roles r
+    WHERE r.oid <> o.oid AND pg_catalog.pg_has_role(o.oid, r.oid, 'USAGE')
+    UNION ALL
+    SELECT format('%s is a member of helix_ai''s owner %s: it can act as the owner, past tenant and worker checks', r.rolname, o.rolname)
+    FROM owner o, pg_catalog.pg_roles r
+    WHERE r.oid <> o.oid AND NOT r.rolsuper AND pg_catalog.pg_has_role(r.oid, o.oid, 'MEMBER')
+    UNION ALL
+    SELECT format('event trigger %s is %s: schema changes to registered tables are not checked', e.name,
+                  CASE WHEN t.oid IS NULL THEN 'missing' WHEN t.evtfoid <> e.fn THEN 'not helix''s' ELSE 'disabled' END)
+    FROM (VALUES ('helix_ai_guard_ddl', 'helix_ai._guard_ddl()'::regprocedure),
+                 ('helix_ai_guard_drop', 'helix_ai._guard_drop()'::regprocedure),
+                 ('helix_ai_guard_rewrite', 'helix_ai._guard_rewrite()'::regprocedure)) AS e(name, fn)
+    LEFT JOIN pg_catalog.pg_event_trigger t ON t.evtname = e.name
+    WHERE t.oid IS NULL OR t.evtenabled NOT IN ('O', 'A') OR t.evtfoid <> e.fn
+    UNION ALL
+    SELECT DISTINCT format('%s has no %s privilege on %s (source %s, registered)', o.rolname, p.priv, t.relid::regclass, t.id)
+    FROM tables t, owner o, (VALUES ('SELECT'), ('TRIGGER')) AS p(priv)
+    WHERE NOT pg_catalog.has_table_privilege(o.oid, t.relid, p.priv)
+    UNION ALL
+    SELECT DISTINCT format('%s has no USAGE privilege on schema %I (source %s, registered)', o.rolname, r.schema_name, r.id)
+    FROM registered r, owner o
+    WHERE r.relid IS NOT NULL AND NOT pg_catalog.has_schema_privilege(o.oid, r.schema_name, 'USAGE')
     UNION ALL
     SELECT format('%s %s is owned by %s, not %s', CASE c.relkind WHEN 'v' THEN 'view' WHEN 'S' THEN 'sequence' ELSE 'table' END,
                   c.oid::regclass, pg_catalog.pg_get_userbyid(c.relowner), o.rolname)

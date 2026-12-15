@@ -34,7 +34,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 140 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 159 at PERFORM
 ALTER TABLE public.k8_docs ENABLE TRIGGER helix_ai_capture;
 -- A trigger with helix's name that calls something else.
 CREATE FUNCTION public.k8_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -51,7 +51,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_docs calls another function
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 140 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 159 at PERFORM
 DROP TRIGGER helix_ai_capture ON public.k8_docs;
 SELECT helix_ai.register_source('public', 'k8_docs', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_again;
  registered_again 
@@ -103,7 +103,7 @@ ERROR:  helix: trigger helix_ai_capture on public.k8_pt_1 is disabled
 HINT:  Drop it (helix creates its own), or fix it, then call register_source again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 19 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 140 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 159 at PERFORM
 ALTER TABLE public.k8_pt_1 ENABLE TRIGGER helix_ai_capture;
 ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 ALTER EVENT TRIGGER helix_ai_guard_drop ENABLE;
@@ -181,6 +181,45 @@ SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'helix_ai is own
 (1 row)
 
 ROLLBACK;
+-- More about the owner (0.3.0): it can log in, roles act as it, it has
+-- someone else's privileges; helix's event triggers off; no privilege on
+-- a registered table.
+BEGIN;
+ALTER ROLE helix_owner LOGIN;
+CREATE ROLE k8_as_owner NOLOGIN;
+GRANT helix_owner TO k8_as_owner;
+CREATE ROLE k8_lender NOLOGIN;
+GRANT k8_lender TO helix_owner;
+ALTER EVENT TRIGGER helix_ai_guard_rewrite DISABLE;
+SELECT problem FROM helix_ai.check_install()
+WHERE problem LIKE 'helix_ai is owned by helix_owner, which can log in%' OR problem LIKE '%k8_as_owner%'
+   OR problem LIKE '%k8_lender%' OR problem LIKE 'event trigger%' ORDER BY 1;
+                                                                      problem                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ event trigger helix_ai_guard_rewrite is disabled: schema changes to registered tables are not checked
+ helix_ai is owned by helix_owner, which can log in: a session logged in as it passes every tenant and worker check; ALTER ROLE helix_owner NOLOGIN
+ helix_ai's owner helix_owner has the privileges of k8_lender: helix's functions run with them too
+ k8_as_owner is a member of helix_ai's owner helix_owner: it can act as the owner, past tenant and worker checks
+(4 rows)
+
+ROLLBACK;
+CREATE TABLE public.k8_noread (id int PRIMARY KEY);
+SET helix.tenant = 'k4-tenant';
+SELECT helix_ai.register_source('public', 'k8_noread', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+REVOKE SELECT ON public.k8_noread FROM helix_owner;
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_noread%';
+                                      problem                                      
+-----------------------------------------------------------------------------------
+ helix_owner has no SELECT privilege on public.k8_noread (source <id>, registered)
+(1 row)
+
+DROP TABLE public.k8_noread CASCADE;
+NOTICE:  drop cascades to view k8_noread_ai
 -- The owner sees every tenant's registrations, with or without a tenant
 -- set, so it has no such note to make.
 SET ROLE helix_owner;

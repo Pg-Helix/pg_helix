@@ -69,7 +69,7 @@ CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
 CREATE UNLOGGED TABLE public.k16_unlogged (id int PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'k16_unlogged', 'k16-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k16_unlogged is unlogged or temporary (or has such a partition, or a foreign one): only permanent tables can be registered
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 45 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 52 at RAISE
 ALTER TABLE public.k16_whole SET UNLOGGED;
 ERROR:  helix: public.k16_whole is registered: it and its partitions must stay permanent tables (not unlogged or foreign)
 CONTEXT:  PL/pgSQL function _guard_ddl() line 118 at RAISE

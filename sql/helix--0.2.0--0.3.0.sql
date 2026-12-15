@@ -6,6 +6,20 @@
 -- objects, made before the functions below are replaced. ci/upgrade-check.sh
 -- fails if an upgraded install's catalog differs from a fresh install.
 
+-- A model is named model_id:model_revision; 0.3.0 refuses a ':' in
+-- model_id, which made that name ambiguous. Stop on such a registration.
+DO $$
+DECLARE
+    v_line text;
+BEGIN
+    SELECT string_agg(format('source %s (%I.%I, model %L)', id, schema_name, table_name, model_id), ', ' ORDER BY id) INTO v_line
+    FROM helix_ai.source WHERE position(':' in model_id) > 0;
+    IF v_line IS NOT NULL THEN
+        RAISE EXCEPTION 'helix upgrade: a model_id contains '':'', which makes model names ambiguous: %', v_line
+            USING HINT = 'Remove that registration first, as a superuser: DROP VIEW <schema>.<table>_ai (if it shows that registration), then DELETE FROM helix_ai.source WHERE id = <id> (its values and jobs go with it). Upgrade, then register the table again under a model_id without '':''.';
+    END IF;
+END $$;
+
 -- Leases (0.3.0): a job's retry time is kept apart from its lease's end,
 -- and a lease records the role holding it. 0.2.0 kept the retry time in
 -- deadline; open jobs become claimable at that time, and leases held while
@@ -449,6 +463,13 @@ BEGIN
     IF v_tenant IS NULL THEN
         RAISE EXCEPTION 'helix: helix.tenant is not set for this session; register_source needs a tenant context';
     END IF;
+    -- Jobs, grants and claim_job name a model as model_id:model_revision:
+    -- with no ':' in model_id, that name means one model only (0.3.0; 'a:b'
+    -- revision 'c' and 'a' revision 'b:c' were the same 'a:b:c').
+    IF position(':' in p_model_id) > 0 THEN
+        RAISE EXCEPTION 'helix: p_model_id must not contain '':'' (got %)', quote_literal(p_model_id)
+            USING HINT = 'A model is named model_id:model_revision; a '':'' in the revision is fine.';
+    END IF;
 
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c
@@ -511,6 +532,10 @@ BEGIN
     -- One table, one tenant: <table>_ai shows one registration's values,
     -- which row-level security would hide from any other tenant. (0.1.0
     -- refused this only by failing to create the view a second time.)
+    -- Registrations of one table wait for each other here (0.3.0), so the
+    -- check sees one made at the same moment once it commits (an advisory
+    -- lock: helix_owner may not LOCK the table itself).
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('helix_ai.register_source'), (v_relid::bigint - 2147483648)::integer);
     IF EXISTS (SELECT 1 FROM helix_ai.source WHERE schema_name = p_schema AND table_name = p_table AND tenant <> v_tenant) THEN
         RAISE EXCEPTION 'helix: %.% is registered by another tenant: a table can be registered by one tenant only', p_schema, p_table;
     END IF;
@@ -567,7 +592,15 @@ BEGIN
     ELSIF NOT EXISTS (SELECT 1 FROM helix_ai.source
                       WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table AND id <> v_id) THEN
         -- First binding for this table in this tenant: it owns <table>_ai.
-        PERFORM helix_ai._create_enriched_view(v_id);
+        -- Another tenant's registration of it, committed after this
+        -- transaction's snapshot (REPEATABLE READ or SERIALIZABLE), made the
+        -- view first: a retry sees it and gets the one-tenant refusal.
+        BEGIN
+            PERFORM helix_ai._create_enriched_view(v_id);
+        EXCEPTION WHEN duplicate_table OR unique_violation THEN
+            RAISE EXCEPTION USING ERRCODE = 'serialization_failure',
+                MESSAGE = format('helix: %I.%I was registered at the same time by another transaction; retry', p_schema, p_table);
+        END;
     END IF;
 
     PERFORM helix_ai._ensure_capture_trigger(p_schema, p_table);
@@ -1747,7 +1780,7 @@ STABLE
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
     WITH owner AS (
-        SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls
+        SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls, r.rolcanlogin
         FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
         WHERE n.nspname = 'helix_ai'
     ),
@@ -1770,6 +1803,36 @@ AS $$
                   CASE WHEN o.rolname = 'helix_owner' THEN 'ALTER ROLE helix_owner NOSUPERUSER NOBYPASSRLS'
                        ELSE 'run helix_post_install_ownership.sql' END)
     FROM owner o WHERE o.rolsuper OR o.rolbypassrls
+    UNION ALL
+    -- 0.3.0: more about the owner. Logging in as it, or acting as it through
+    -- a membership, bypasses helix's tenant and worker checks; a role it is
+    -- a member of lends helix's functions its privileges.
+    SELECT format('helix_ai is owned by %s, which can log in: a session logged in as it passes every tenant and worker check; ALTER ROLE %s NOLOGIN', o.rolname, o.rolname)
+    FROM owner o WHERE o.rolcanlogin AND NOT o.rolsuper
+    UNION ALL
+    SELECT format('helix_ai''s owner %s has the privileges of %s: helix''s functions run with them too', o.rolname, r.rolname)
+    FROM owner o, pg_catalog.pg_roles r
+    WHERE r.oid <> o.oid AND pg_catalog.pg_has_role(o.oid, r.oid, 'USAGE')
+    UNION ALL
+    SELECT format('%s is a member of helix_ai''s owner %s: it can act as the owner, past tenant and worker checks', r.rolname, o.rolname)
+    FROM owner o, pg_catalog.pg_roles r
+    WHERE r.oid <> o.oid AND NOT r.rolsuper AND pg_catalog.pg_has_role(r.oid, o.oid, 'MEMBER')
+    UNION ALL
+    SELECT format('event trigger %s is %s: schema changes to registered tables are not checked', e.name,
+                  CASE WHEN t.oid IS NULL THEN 'missing' WHEN t.evtfoid <> e.fn THEN 'not helix''s' ELSE 'disabled' END)
+    FROM (VALUES ('helix_ai_guard_ddl', 'helix_ai._guard_ddl()'::regprocedure),
+                 ('helix_ai_guard_drop', 'helix_ai._guard_drop()'::regprocedure),
+                 ('helix_ai_guard_rewrite', 'helix_ai._guard_rewrite()'::regprocedure)) AS e(name, fn)
+    LEFT JOIN pg_catalog.pg_event_trigger t ON t.evtname = e.name
+    WHERE t.oid IS NULL OR t.evtenabled NOT IN ('O', 'A') OR t.evtfoid <> e.fn
+    UNION ALL
+    SELECT DISTINCT format('%s has no %s privilege on %s (source %s, registered)', o.rolname, p.priv, t.relid::regclass, t.id)
+    FROM tables t, owner o, (VALUES ('SELECT'), ('TRIGGER')) AS p(priv)
+    WHERE NOT pg_catalog.has_table_privilege(o.oid, t.relid, p.priv)
+    UNION ALL
+    SELECT DISTINCT format('%s has no USAGE privilege on schema %I (source %s, registered)', o.rolname, r.schema_name, r.id)
+    FROM registered r, owner o
+    WHERE r.relid IS NOT NULL AND NOT pg_catalog.has_schema_privilege(o.oid, r.schema_name, 'USAGE')
     UNION ALL
     SELECT format('%s %s is owned by %s, not %s', CASE c.relkind WHEN 'v' THEN 'view' WHEN 'S' THEN 'sequence' ELSE 'table' END,
                   c.oid::regclass, pg_catalog.pg_get_userbyid(c.relowner), o.rolname)
