@@ -135,6 +135,25 @@ $$;
 REVOKE ALL ON FUNCTION helix_ai.request_refresh(bigint, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.request_refresh(bigint, jsonb) TO PUBLIC;
 
+-- _row_lookup_sql (0.3.0): SQL that finds one row of p_source's table by $2,
+-- a stored key (its canonical text read back as each column's type, so run
+-- it in the canonical settings), and returns the row's digest and key; $1
+-- is the key columns.
+CREATE OR REPLACE FUNCTION helix_ai._row_lookup_sql(p_source helix_ai.source, p_relid oid, p_types text[])
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+    SELECT format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE %s',
+                  helix_ai._digest_sql(p_source.key_columns, p_source.tracked_columns, p_relid, 't'),
+                  p_relid::regclass,
+                  string_agg(format('t.%I = ($2 ->> %L)::%s', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord))
+    FROM unnest(p_source.key_columns, p_types) WITH ORDINALITY AS k(col, typ, ord)
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._row_lookup_sql(helix_ai.source, oid, text[]) FROM PUBLIC;
+
 -- _backfill_one (0.3.0): queue one row for backfill, the way
 -- request_refresh does: take the key's sidecar row lock first (adding a
 -- placeholder if it has none), then read the row again in a new statement.
@@ -262,17 +281,14 @@ BEGIN
     -- One row by key (the key's canonical text read back as its type, in
     -- the fixed settings above), and the next rows in the primary key's
     -- order, from the start or after a key.
-    SELECT format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE %s',
-                  helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, 't'),
-                  v_relid::regclass,
-                  string_agg(format('t.%I = ($2 ->> %L)::%s', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord)),
-           format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t ORDER BY %s LIMIT $3',
+    v_lookup := helix_ai._row_lookup_sql(v_source, v_relid, v_types);
+    SELECT format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t ORDER BY %s LIMIT $3',
                   v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord)),
            format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE ROW(%s) > ROW(%s) ORDER BY %s LIMIT $3',
                   v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord),
                   string_agg(format('($2 ->> %L)::%s', k.col, k.typ), ', ' ORDER BY k.ord),
                   string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord))
-    INTO v_lookup, v_first, v_next
+    INTO v_first, v_next
     FROM unnest(v_source.key_columns, v_types) WITH ORDINALITY AS k(col, typ, ord);
 
     -- A window of at least 1000 rows at a time. Each row's value is looked

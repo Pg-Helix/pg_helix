@@ -14,6 +14,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | `purge_jobs(p_older_than interval DEFAULT '7 days')` | `bigint` (jobs deleted) | owner only (no grant) |
 | `check_install()` | `TABLE (problem text)` | owner and superusers (no grant) |
 | `check_consistency(p_source_id bigint DEFAULT NULL)` | `TABLE (source_id bigint, source_key jsonb, problem text)` | owner and superusers (no grant) |
+| `requeue_waiting(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (values fixed) | owner and superusers (no grant) |
 | `version()` | `text` | PUBLIC |
 
 `register_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
@@ -57,8 +58,10 @@ A row key has at most one open job.
 - **Who holds a lease.** A lease belongs to the role that called `claim_job`, at the epoch it returned, until its deadline. Only that role can read the input, publish or call `fail_job` with it. Workers that connect as the same role can use each other's leases; give workers that must not do so separate roles.
 - **The lease expires.** A worker whose lease has expired can no longer read the input, publish or call `fail_job`. The deadline is compared with the real time when the call runs, after any lock it waited for, not with the start of its transaction.
 - **`fail_job`.** It records the worker's error, ends the lease, and makes the job claimable again after `p_retry_after_seconds` (0 to 86400). The epoch it ends is nobody's: the next lease starts when `claim_job` hands the job out again. It returns false if the caller does not hold the lease.
-- **Attempts run out.** `claim_job` dead-letters a job once its attempts exceed `p_max_attempts`, clamped to 1 to 100, and goes on to the next claimable job; it returns NULL only when there is none. `p_lease_seconds` is clamped to 1 to 3600.
+- **Attempts run out.** `claim_job` dead-letters a job once its attempts exceed `p_max_attempts`, clamped to 1 to 100, and goes on to the next claimable job; it returns NULL only when there is none. A value still waiting for that job becomes `failed`: with no value if the first try failed, keeping its old value if a refresh failed. If another transaction holds that value's lock at that moment, the job is left for a later claim rather than dead-lettered without it. `p_lease_seconds` is clamped to 1 to 3600.
 - **Cleanup.** `purge_jobs` deletes jobs that were closed (published, superseded, refused or dead-lettered) longer ago than `p_older_than`. Schedule it yourself.
+
+A value is never left `pending` or `stale` without an open job. `check_consistency()` reports one if it happens anyway; `requeue_waiting(source_id)`, run by the owner until it returns 0, gives each a job for its row as it is now, or marks it deleted if its row is gone.
 
 `job.closed_reason` records why a job closed: `done`, `superseded`, `tombstoned`, `dead_lettered`, or the outcome `publish_result` refused it with. `job.last_error` holds the error the worker last reported with `fail_job`.
 

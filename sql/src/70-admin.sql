@@ -174,3 +174,90 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai.purge_jobs(interval) FROM PUBLIC;
+
+-- requeue_waiting (0.3.0): values left pending or stale with no open job,
+-- which nothing would ever compute (check_consistency lists them), get a
+-- job for their row as it is now; one whose row is gone is marked deleted.
+-- Each is locked and checked again first. A key that no longer reads as
+-- its column's type is skipped with a NOTICE. Fixes up to p_batch per
+-- call and returns how many: call it until it returns 0. Reads all of the
+-- registration's values. Not granted to PUBLIC: the extension owner and
+-- superusers run it, and only for a table whose every row they can read.
+CREATE OR REPLACE FUNCTION helix_ai.requeue_waiting(p_source_id bigint, p_batch integer DEFAULT 1000)
+RETURNS integer
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai, pg_temp
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_relid      oid;
+    v_lookup     text;
+    v_key        jsonb;
+    v_status     helix_ai.pseudo_column_status;
+    v_generation bigint;
+    v_digest     text;
+    v_row_key    jsonb;
+    v_count      integer := 0;
+    v_batch      integer := least(greatest(coalesce(p_batch, 1000), 1), 100000);
+    v_tenant     text := current_setting('helix.tenant', true);
+BEGIN
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
+    IF v_source.id IS NULL THEN
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
+    IF v_relid IS NULL THEN
+        RAISE EXCEPTION 'helix: the table of source % no longer exists', p_source_id;
+    END IF;
+    -- A row it cannot see would look gone.
+    IF NOT helix_ai._reads_all_rows(v_relid) THEN
+        RAISE EXCEPTION 'helix: % cannot read every row of %', current_user, v_relid::regclass;
+    END IF;
+    v_lookup := helix_ai._row_lookup_sql(v_source, v_relid, helix_ai._key_types(v_relid, v_source.key_columns));
+    -- derived_value's row-level security: act as the registration's tenant.
+    PERFORM set_config('helix.tenant', v_source.tenant, true);
+
+    FOR v_key IN
+        SELECT dv.source_key FROM helix_ai.derived_value dv
+        WHERE dv.source_id = v_source.id AND dv.status IN ('pending', 'stale')
+          AND NOT EXISTS (SELECT 1 FROM helix_ai.job j
+                          WHERE j.source_id = dv.source_id AND j.source_key = dv.source_key
+                            AND j.completed_at IS NULL AND NOT j.dead_letter)
+    LOOP
+        SELECT status, generation INTO v_status, v_generation FROM helix_ai.derived_value
+        WHERE source_id = v_source.id AND source_key_text = v_key::text
+        FOR UPDATE;
+        CONTINUE WHEN NOT FOUND OR v_status NOT IN ('pending', 'stale')
+            OR EXISTS (SELECT 1 FROM helix_ai.job j
+                       WHERE j.source_id = v_source.id AND j.source_key = v_key
+                         AND j.completed_at IS NULL AND NOT j.dead_letter);
+        BEGIN
+            EXECUTE v_lookup INTO v_digest, v_row_key USING v_source.key_columns, v_key;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'helix: value % of source % not requeued: %', v_key, v_source.id, SQLERRM;
+            CONTINUE;
+        END;
+        IF v_digest IS NULL THEN
+            PERFORM helix_ai._tombstone_key(v_source.id, v_source.tenant, v_key);
+        ELSIF v_row_key IS DISTINCT FROM v_key THEN
+            -- The key matched a row whose own key prints otherwise (1 and
+            -- 1.0, a case-insensitive type): not this value's row as stored.
+            RAISE NOTICE 'helix: value % of source % not requeued: its row''s key is now %', v_key, v_source.id, v_row_key;
+            CONTINUE;
+        ELSE
+            UPDATE helix_ai.derived_value SET source_digest = v_digest
+            WHERE source_id = v_source.id AND source_key_text = v_key::text;
+            PERFORM helix_ai._enqueue(v_source, v_key, v_digest, v_generation, false);
+        END IF;
+        v_count := v_count + 1;
+        EXIT WHEN v_count >= v_batch;
+    END LOOP;
+    PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+    RETURN v_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.requeue_waiting(bigint, integer) FROM PUBLIC;

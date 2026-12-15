@@ -150,7 +150,7 @@ GROUP BY c.relname ORDER BY 1;
 RESET helix.tenant;
 INSERT INTO public.k4_pt VALUES (5, 'z');
 ERROR:  helix: write to public.k4_pt with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
-CONTEXT:  PL/pgSQL function _capture_change() line 104 at RAISE
+CONTEXT:  PL/pgSQL function _capture_change() line 107 at RAISE
 DROP TABLE public.k4_pt CASCADE;
 NOTICE:  drop cascades to view k4_pt_ai
 DROP OWNED BY k4_part_app;
