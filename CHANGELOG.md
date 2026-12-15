@@ -2,6 +2,32 @@
 
 ## 0.3.0 (unreleased)
 
+This release answers an outside review of 0.2.0. Its points, and what this release did with each:
+
+| # | Point | What changed | Checked by |
+|---|---|---|---|
+| 1 | Backfill vs a concurrent delete | Each row is locked and read again before it is queued; a deleted row is never revived | concurrency "backfill vs a concurrent delete / update / reinsert / DETACH PARTITION" |
+| 2 | Retry state vs an active lease | `available_at` for retries; `deadline` only for a lease; the epoch `fail_job` ends is no one's | `k13_lease_state` |
+| 3 | `now()` in lease checks | Real time (`clock_timestamp()`), checked after the locks | concurrency "publish_result that waits on a lock past its lease" |
+| 4 | Dead-letter vs a locked value | A job is dead-lettered only with the value waiting for it; `requeue_waiting` repairs | `k15_dead_letter`, concurrency "claim_job dead-lettering while another transaction holds the value's lock" |
+| 5 | Upgrade keeps unverified ready values | A ready value stays ready only when its 0.1.0 digest matches the row and it fits `dims`; 0.2.0 -> 0.3.0 requeues misfits and waiting values | `ci/upgrade-check.sh` (data, repair) |
+| 6 | Schema changes that change row content | Covered columns recorded and compared; rewrites refused; supported changes listed in `docs/setup.md` | `k16_ddl_guard_2`, `ci/install-check.sh` |
+| 7 | Trigger rename | `ALTER TRIGGER` guarded; helix's triggers keep their names | `k16_ddl_guard_2` |
+| 8 | Partitions: warnings instead of refusals | Refused: unguardable partitions, detach/drop under RLS with live values, foreign partitions | `k17_partition_strict`, `k4_partitioned` |
+| 9 | Unlogged and temporary tables | Refused at registration and after | `k16_ddl_guard_2` |
+| 10 | Tenant vs application RLS | Documented: the tenant is the security boundary | `docs/setup.md` |
+| 11 | Wildcard grants after an upgrade | `check_install` reports them; `docs/setup.md` shows how to replace them | `k8_check_install` |
+| 12 | Lease ownership | A lease belongs to the claiming role | `k13_lease_state` |
+| 13 | Ambiguous model names | `:` refused in `model_id`; the upgrade stops on one | `k3_model_revision_identity`, `ci/upgrade-check.sh` |
+| 14 | Install checks | `check_install` reports owner login, memberships, event triggers, missing privileges | `k8_check_install` |
+| 15 | Backfill scalability | Keyset walk from the last key; flat per-call cost | `k14_backfill`, measured (see Changed) |
+| 16 | Reference worker | Any `dims`; `claim_job` no longer ends `--once` early | `worker.py --self-test`, `k13_lease_state` |
+| 17 | Queue monitoring | Not in this release (planned: a queue status view) | |
+| 18 | Code organization | SQL built from modules in `sql/src/` | `ci/check-version.sh` |
+| 19 | More tests | `check_consistency()`, 8 new concurrency scenarios, a randomized state-machine check | `ci/fuzz.sql`, `test/concurrency/` |
+| 20-23 | pgvector, a real-model example, strict freshness reads, source lifecycle (`unregister_source`) | Not in this release: planned next | |
+| 24 | Document chunking | Not planned yet | |
+
 ### Added
 
 - `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.

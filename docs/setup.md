@@ -106,6 +106,16 @@ A superuser has every role's privileges, but its tenant still needs a row. Membe
 
 Each table is registered by one tenant. If a second tenant tries to register it, it gets an error.
 
+### The tenant is the security boundary
+
+helix decides who may see a tenant's values by tenant, not by your application's own rules. Before you give a role membership, know what it gets:
+
+- **Values.** A member of a tenant who can `SELECT` from `helix_ai.derived_value` or `helix_ai.status` sees every value of that tenant, for every row of every table it registered. Your application table's row-level security does not apply to those two tables; helix's tenant policies do.
+- **`<table>_ai`.** The view runs with the reader's privileges (`security_invoker`), so your table's row-level security decides which rows, and so which values, a reader sees through it. But reading it needs `SELECT` on `helix_ai.derived_value`, so the same role can also query that table directly.
+- **Refreshing.** `request_refresh` and `backfill` check that the caller may `SELECT` from the table, then read rows as `helix_owner`. A member can therefore queue a row that your row-level security hides from it. It learns no row content, only whether the key exists.
+
+So treat every member of a tenant as trusted with all of that tenant's derived values. If different people within one tenant must see different rows' values, keep them away from `helix_ai.derived_value` and `helix_ai.status` and from `<table>_ai`, and serve values through your own views or functions. Finer, row-level authorization inside a tenant is not part of helix yet.
+
 ## Worker grants
 
 `claim_job` returns only the jobs that `helix_ai.worker_grant (member, tenant, target_model)` grants to the calling role. A row matches when each of its columns is NULL or equal. The role is checked the same way as for tenant membership.
@@ -120,6 +130,8 @@ For a job the caller is not granted:
 - `fail_job` returns false.
 
 As with `tenant_member`, delete a role's rows before `DROP ROLE`.
+
+A worker grant says which jobs a role may take. A lease says which worker holds one job now: it belongs to the role that called `claim_job`, at the epoch it returned, until its deadline. Workers that connect as the same role can use each other's leases, if they learn the job id and epoch. Give workers that must not do so separate roles.
 
 `get_job_input` and `publish_result` set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call its own transaction. Autocommit does this.
 
