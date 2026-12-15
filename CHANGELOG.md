@@ -5,9 +5,12 @@
 ### Added
 
 - `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.
+- `helix_ai.requeue_waiting(source_id, batch)` gives each value left `pending` or `stale` with no open job a job for its row as it is now, or marks it deleted if its row is gone. It is owner-only and reads all of the registration's values.
 
 ### Changed
 
+- When `claim_job` dead-letters a job, a `stale` value waiting for it now becomes `failed` too, keeping its old value (`failed` with a value: a refresh failed; with none: the first try did). 0.2.0 left it `stale` with no job.
+- A row change makes its value `stale` whenever it has a value (also a `stale` or `failed` one), and `pending` only when it has none; 0.2.0 made a `stale` or `failed` value `pending`, which means no value yet.
 - `backfill` walks the table in key order from where the last call stopped (new column `helix_ai.source.backfill_after`), so each call costs about the same however much is already queued (0.2.0 re-walked the queued rows and held all their keys in memory). In one measurement, 10,000-row calls took 1.6 s at 100,000 rows and 1.9 s at 5,000,000 rows, and a full backfill of 1,000,000 rows took 173 s instead of 445 s. A call that meets only rows already queued walks on until it queues one or reaches the end (the first call after a new walk starts on a large table that is mostly queued). Once the walk is done, calls return 0 at once; a new walk starts when a partition that has rows is attached, or with the new parameter `p_restart => true`.
 - A lease belongs to the role that claimed the job: another role, even one granted the same tenant and model, can no longer read the input, publish or fail it. `helix_ai.job` has two new columns: `leased_by` (that role) and `available_at` (when a job handed back with `fail_job` may be claimed again). `deadline` is now only a lease's end.
 - `claim_job` goes on to the next job after dead-lettering one; it returns NULL only when there is nothing to claim (0.2.0 returned NULL, so a worker that stops on NULL stopped early).
@@ -19,8 +22,11 @@
 - A lease was checked against `now()`, the start of the caller's transaction, so a `publish_result` that started inside its lease and got its locks after the lease ran out was accepted. Leases are now checked against the real time after the locks. (concurrency "publish_result that waits on a lock past its lease")
 - `backfill` could set the value of a row deleted while it ran back to `pending`, with a job for a row that no longer existed. It read the row in its scan's snapshot and then revived the deleted value. Each row is now queued after taking its value lock and reading it again, as `request_refresh` does. (concurrency "backfill vs a concurrent delete of the row it read")
 
+- `claim_job` dead-lettered a job even when another transaction held its value's lock (it skipped the value so the two could not deadlock), and the value stayed `pending` with no job, never to be computed. It now leaves such a job for a later claim. (concurrency "claim_job dead-lettering while another transaction holds the value's lock", `k15_dead_letter`)
+
 ### Upgrade notes (from 0.2.0)
 
+- Values 0.2.0 left `pending` or `stale` with no job stay so after the upgrade: run `SELECT * FROM helix_ai.check_consistency()`, then `helix_ai.requeue_waiting(source_id)` for each registration it names, until it returns 0.
 - `backfill` has a new signature (an added last parameter, `p_restart`); calls without it work as before. The function is dropped and created again with its default privileges (`EXECUTE` for PUBLIC), so `GRANT`s or `REVOKE`s you made on it yourself must be made again.
 - Leases held while upgrading end: their workers get `stale_lease`, and the jobs can be claimed again once the old deadline passes.
 - The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.

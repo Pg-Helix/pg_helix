@@ -84,4 +84,10 @@ cc_run_scenario \
     setup_backfill_detach.sql session_bf_detach.sql session_bf_call.sql check_backfill_detach.sql \
     || fail=1
 
+cc_run_scenario \
+    "claim_job dead-lettering while another transaction holds the value's lock: no value left waiting" \
+    "helix_cc_dl_locked_$RUN_ID" \
+    setup_deadletter_locked.sql session_dl_holder.sql session_dl_claim.sql check_deadletter_locked.sql \
+    || fail=1
+
 exit $fail

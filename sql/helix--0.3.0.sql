@@ -925,7 +925,10 @@ BEGIN
                     -- alone can't be trusted here.
                     WHEN helix_ai.derived_value.status = 'deleted' THEN 'pending'::helix_ai.pseudo_column_status
                     WHEN helix_ai.derived_value.source_digest IS DISTINCT FROM EXCLUDED.source_digest THEN
-                        CASE WHEN helix_ai.derived_value.status = 'ready' THEN 'stale'::helix_ai.pseudo_column_status ELSE 'pending'::helix_ai.pseudo_column_status END
+                        -- stale: there is a value, for older content (0.3.0:
+                        -- also a stale or failed one that has a value; 0.2.0
+                        -- made those pending, which means no value yet).
+                        CASE WHEN helix_ai.derived_value.value IS NOT NULL THEN 'stale'::helix_ai.pseudo_column_status ELSE 'pending'::helix_ai.pseudo_column_status END
                     ELSE helix_ai.derived_value.status
                 END,
                 source_digest = EXCLUDED.source_digest,
@@ -1230,6 +1233,25 @@ $$;
 REVOKE ALL ON FUNCTION helix_ai.request_refresh(bigint, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.request_refresh(bigint, jsonb) TO PUBLIC;
 
+-- _row_lookup_sql (0.3.0): SQL that finds one row of p_source's table by $2,
+-- a stored key (its canonical text read back as each column's type, so run
+-- it in the canonical settings), and returns the row's digest and key; $1
+-- is the key columns.
+CREATE FUNCTION helix_ai._row_lookup_sql(p_source helix_ai.source, p_relid oid, p_types text[])
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+    SELECT format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE %s',
+                  helix_ai._digest_sql(p_source.key_columns, p_source.tracked_columns, p_relid, 't'),
+                  p_relid::regclass,
+                  string_agg(format('t.%I = ($2 ->> %L)::%s', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord))
+    FROM unnest(p_source.key_columns, p_types) WITH ORDINALITY AS k(col, typ, ord)
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._row_lookup_sql(helix_ai.source, oid, text[]) FROM PUBLIC;
+
 -- _backfill_one (0.3.0): queue one row for backfill, the way
 -- request_refresh does: take the key's sidecar row lock first (adding a
 -- placeholder if it has none), then read the row again in a new statement.
@@ -1357,17 +1379,14 @@ BEGIN
     -- One row by key (the key's canonical text read back as its type, in
     -- the fixed settings above), and the next rows in the primary key's
     -- order, from the start or after a key.
-    SELECT format('SELECT %s, helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE %s',
-                  helix_ai._digest_sql(v_source.key_columns, v_source.tracked_columns, v_relid, 't'),
-                  v_relid::regclass,
-                  string_agg(format('t.%I = ($2 ->> %L)::%s', k.col, k.col, k.typ), ' AND ' ORDER BY k.ord)),
-           format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t ORDER BY %s LIMIT $3',
+    v_lookup := helix_ai._row_lookup_sql(v_source, v_relid, v_types);
+    SELECT format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t ORDER BY %s LIMIT $3',
                   v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord)),
            format('SELECT helix_ai._row_key_jsonb($1, t) FROM %s AS t WHERE ROW(%s) > ROW(%s) ORDER BY %s LIMIT $3',
                   v_relid::regclass, string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord),
                   string_agg(format('($2 ->> %L)::%s', k.col, k.typ), ', ' ORDER BY k.ord),
                   string_agg(format('t.%I', k.col), ', ' ORDER BY k.ord))
-    INTO v_lookup, v_first, v_next
+    INTO v_first, v_next
     FROM unnest(v_source.key_columns, v_types) WITH ORDINALITY AS k(col, typ, ord);
 
     -- A window of at least 1000 rows at a time. Each row's value is looked
@@ -1460,6 +1479,7 @@ DECLARE
     v_all_tenants boolean;
     v_tenants     text[];
     v_prev_tenant text;
+    v_passed      uuid[] := '{}';
 BEGIN
     -- A lease of 0 or a huge one, or a retry budget of 0, is a caller bug
     -- that would make jobs unclaimable or stuck: clamp to sane bounds.
@@ -1491,6 +1511,8 @@ BEGIN
           AND (available_at IS NULL OR available_at <= pg_catalog.clock_timestamp())
           -- Only jobs of tenants this role is granted for this model (0.2.0).
           AND (v_all_tenants OR tenant = ANY (v_tenants))
+          -- Not one this call already left for later.
+          AND job_id <> ALL (v_passed)
         ORDER BY created_at
         FOR UPDATE SKIP LOCKED
         LIMIT 1;
@@ -1499,35 +1521,52 @@ BEGIN
             RETURN NULL;
         END IF;
 
-        UPDATE helix_ai.job SET attempts = attempts + 1 WHERE job_id = v_job_id
-        RETURNING * INTO v_job;
+        SELECT * INTO v_job FROM helix_ai.job WHERE job_id = v_job_id;
 
-        IF v_job.attempts > p_max_attempts THEN
-            UPDATE helix_ai.job SET dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
-            WHERE job_id = v_job_id;
+        IF v_job.attempts + 1 > p_max_attempts THEN
             -- helix_ai.derived_value is tenant-RLS'd and a worker session
             -- normally has no helix.tenant: take it from the job, as
             -- publish_result does, or this UPDATE silently matches no row.
             v_prev_tenant := current_setting('helix.tenant', true);
             PERFORM set_config('helix.tenant', v_job.tenant, true);
-            -- Writers lock this row before the job (which this call already
-            -- holds): SKIP LOCKED, not wait, or the two could deadlock. A
-            -- writer holding it is changing the row and queues a new job.
-            UPDATE helix_ai.derived_value
-            SET status = 'failed'
-            WHERE (source_id, source_key) IN (
-                SELECT source_id, source_key FROM helix_ai.derived_value
-                WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
-                  AND source_digest = v_job.source_digest AND generation = v_job.source_generation
-                  AND status = 'pending'
-                FOR UPDATE SKIP LOCKED);
+            -- The job's value, if it still waits for this job, becomes
+            -- failed with it (a stale value keeps its old value: failed with
+            -- a value means a refresh failed, with none the first try did).
+            -- Writers lock that row before the job, which this call holds:
+            -- take it without waiting, or the two could deadlock. If another
+            -- transaction holds it, leave the job for a later claim (0.3.0:
+            -- 0.2.0 dead-lettered it anyway, and the value was left waiting
+            -- with no job).
+            IF EXISTS (SELECT 1 FROM helix_ai.derived_value
+                       WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
+                         AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+                         AND status IN ('pending', 'stale')) THEN
+                UPDATE helix_ai.derived_value
+                SET status = 'failed'
+                WHERE (source_id, source_key) IN (
+                    SELECT source_id, source_key FROM helix_ai.derived_value
+                    WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
+                      AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+                      AND status IN ('pending', 'stale')
+                    FOR UPDATE SKIP LOCKED);
+                IF NOT FOUND THEN
+                    -- Left exactly as it was (attempts too).
+                    PERFORM set_config('helix.tenant', coalesce(v_prev_tenant, ''), true);
+                    v_passed := v_passed || v_job_id;
+                    CONTINUE;
+                END IF;
+            END IF;
+            UPDATE helix_ai.job
+            SET attempts = attempts + 1, dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
+            WHERE job_id = v_job_id;
             -- The caller's tenant again, before the next job (0.3.0).
             PERFORM set_config('helix.tenant', coalesce(v_prev_tenant, ''), true);
             CONTINUE;
         END IF;
 
         UPDATE helix_ai.job
-        SET lease_epoch = lease_epoch + 1,
+        SET attempts = attempts + 1,
+            lease_epoch = lease_epoch + 1,
             deadline = pg_catalog.clock_timestamp() + make_interval(secs => p_lease_seconds),
             available_at = NULL,
             leased_by = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = helix_ai._caller())
@@ -2023,6 +2062,93 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai.purge_jobs(interval) FROM PUBLIC;
+
+-- requeue_waiting (0.3.0): values left pending or stale with no open job,
+-- which nothing would ever compute (check_consistency lists them), get a
+-- job for their row as it is now; one whose row is gone is marked deleted.
+-- Each is locked and checked again first. A key that no longer reads as
+-- its column's type is skipped with a NOTICE. Fixes up to p_batch per
+-- call and returns how many: call it until it returns 0. Reads all of the
+-- registration's values. Not granted to PUBLIC: the extension owner and
+-- superusers run it, and only for a table whose every row they can read.
+CREATE FUNCTION helix_ai.requeue_waiting(p_source_id bigint, p_batch integer DEFAULT 1000)
+RETURNS integer
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai, pg_temp
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_relid      oid;
+    v_lookup     text;
+    v_key        jsonb;
+    v_status     helix_ai.pseudo_column_status;
+    v_generation bigint;
+    v_digest     text;
+    v_row_key    jsonb;
+    v_count      integer := 0;
+    v_batch      integer := least(greatest(coalesce(p_batch, 1000), 1), 100000);
+    v_tenant     text := current_setting('helix.tenant', true);
+BEGIN
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id;
+    IF v_source.id IS NULL THEN
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
+    IF v_relid IS NULL THEN
+        RAISE EXCEPTION 'helix: the table of source % no longer exists', p_source_id;
+    END IF;
+    -- A row it cannot see would look gone.
+    IF NOT helix_ai._reads_all_rows(v_relid) THEN
+        RAISE EXCEPTION 'helix: % cannot read every row of %', current_user, v_relid::regclass;
+    END IF;
+    v_lookup := helix_ai._row_lookup_sql(v_source, v_relid, helix_ai._key_types(v_relid, v_source.key_columns));
+    -- derived_value's row-level security: act as the registration's tenant.
+    PERFORM set_config('helix.tenant', v_source.tenant, true);
+
+    FOR v_key IN
+        SELECT dv.source_key FROM helix_ai.derived_value dv
+        WHERE dv.source_id = v_source.id AND dv.status IN ('pending', 'stale')
+          AND NOT EXISTS (SELECT 1 FROM helix_ai.job j
+                          WHERE j.source_id = dv.source_id AND j.source_key = dv.source_key
+                            AND j.completed_at IS NULL AND NOT j.dead_letter)
+    LOOP
+        SELECT status, generation INTO v_status, v_generation FROM helix_ai.derived_value
+        WHERE source_id = v_source.id AND source_key_text = v_key::text
+        FOR UPDATE;
+        CONTINUE WHEN NOT FOUND OR v_status NOT IN ('pending', 'stale')
+            OR EXISTS (SELECT 1 FROM helix_ai.job j
+                       WHERE j.source_id = v_source.id AND j.source_key = v_key
+                         AND j.completed_at IS NULL AND NOT j.dead_letter);
+        BEGIN
+            EXECUTE v_lookup INTO v_digest, v_row_key USING v_source.key_columns, v_key;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'helix: value % of source % not requeued: %', v_key, v_source.id, SQLERRM;
+            CONTINUE;
+        END;
+        IF v_digest IS NULL THEN
+            PERFORM helix_ai._tombstone_key(v_source.id, v_source.tenant, v_key);
+        ELSIF v_row_key IS DISTINCT FROM v_key THEN
+            -- The key matched a row whose own key prints otherwise (1 and
+            -- 1.0, a case-insensitive type): not this value's row as stored.
+            RAISE NOTICE 'helix: value % of source % not requeued: its row''s key is now %', v_key, v_source.id, v_row_key;
+            CONTINUE;
+        ELSE
+            UPDATE helix_ai.derived_value SET source_digest = v_digest
+            WHERE source_id = v_source.id AND source_key_text = v_key::text;
+            PERFORM helix_ai._enqueue(v_source, v_key, v_digest, v_generation, false);
+        END IF;
+        v_count := v_count + 1;
+        EXIT WHEN v_count >= v_batch;
+    END LOOP;
+    PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+    RETURN v_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai.requeue_waiting(bigint, integer) FROM PUBLIC;
 
 -- _sync_partitions: bring the record for registered table p_root in line
 -- with its partition tree. Partitions gone (detached or dropped, at any

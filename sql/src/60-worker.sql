@@ -51,6 +51,7 @@ DECLARE
     v_all_tenants boolean;
     v_tenants     text[];
     v_prev_tenant text;
+    v_passed      uuid[] := '{}';
 BEGIN
     -- A lease of 0 or a huge one, or a retry budget of 0, is a caller bug
     -- that would make jobs unclaimable or stuck: clamp to sane bounds.
@@ -82,6 +83,8 @@ BEGIN
           AND (available_at IS NULL OR available_at <= pg_catalog.clock_timestamp())
           -- Only jobs of tenants this role is granted for this model (0.2.0).
           AND (v_all_tenants OR tenant = ANY (v_tenants))
+          -- Not one this call already left for later.
+          AND job_id <> ALL (v_passed)
         ORDER BY created_at
         FOR UPDATE SKIP LOCKED
         LIMIT 1;
@@ -90,35 +93,52 @@ BEGIN
             RETURN NULL;
         END IF;
 
-        UPDATE helix_ai.job SET attempts = attempts + 1 WHERE job_id = v_job_id
-        RETURNING * INTO v_job;
+        SELECT * INTO v_job FROM helix_ai.job WHERE job_id = v_job_id;
 
-        IF v_job.attempts > p_max_attempts THEN
-            UPDATE helix_ai.job SET dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
-            WHERE job_id = v_job_id;
+        IF v_job.attempts + 1 > p_max_attempts THEN
             -- helix_ai.derived_value is tenant-RLS'd and a worker session
             -- normally has no helix.tenant: take it from the job, as
             -- publish_result does, or this UPDATE silently matches no row.
             v_prev_tenant := current_setting('helix.tenant', true);
             PERFORM set_config('helix.tenant', v_job.tenant, true);
-            -- Writers lock this row before the job (which this call already
-            -- holds): SKIP LOCKED, not wait, or the two could deadlock. A
-            -- writer holding it is changing the row and queues a new job.
-            UPDATE helix_ai.derived_value
-            SET status = 'failed'
-            WHERE (source_id, source_key) IN (
-                SELECT source_id, source_key FROM helix_ai.derived_value
-                WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
-                  AND source_digest = v_job.source_digest AND generation = v_job.source_generation
-                  AND status = 'pending'
-                FOR UPDATE SKIP LOCKED);
+            -- The job's value, if it still waits for this job, becomes
+            -- failed with it (a stale value keeps its old value: failed with
+            -- a value means a refresh failed, with none the first try did).
+            -- Writers lock that row before the job, which this call holds:
+            -- take it without waiting, or the two could deadlock. If another
+            -- transaction holds it, leave the job for a later claim (0.3.0:
+            -- 0.2.0 dead-lettered it anyway, and the value was left waiting
+            -- with no job).
+            IF EXISTS (SELECT 1 FROM helix_ai.derived_value
+                       WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
+                         AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+                         AND status IN ('pending', 'stale')) THEN
+                UPDATE helix_ai.derived_value
+                SET status = 'failed'
+                WHERE (source_id, source_key) IN (
+                    SELECT source_id, source_key FROM helix_ai.derived_value
+                    WHERE source_id = v_job.source_id AND source_key_text = v_job.source_key::text
+                      AND source_digest = v_job.source_digest AND generation = v_job.source_generation
+                      AND status IN ('pending', 'stale')
+                    FOR UPDATE SKIP LOCKED);
+                IF NOT FOUND THEN
+                    -- Left exactly as it was (attempts too).
+                    PERFORM set_config('helix.tenant', coalesce(v_prev_tenant, ''), true);
+                    v_passed := v_passed || v_job_id;
+                    CONTINUE;
+                END IF;
+            END IF;
+            UPDATE helix_ai.job
+            SET attempts = attempts + 1, dead_letter = true, completed_at = now(), closed_reason = 'dead_lettered'
+            WHERE job_id = v_job_id;
             -- The caller's tenant again, before the next job (0.3.0).
             PERFORM set_config('helix.tenant', coalesce(v_prev_tenant, ''), true);
             CONTINUE;
         END IF;
 
         UPDATE helix_ai.job
-        SET lease_epoch = lease_epoch + 1,
+        SET attempts = attempts + 1,
+            lease_epoch = lease_epoch + 1,
             deadline = pg_catalog.clock_timestamp() + make_interval(secs => p_lease_seconds),
             available_at = NULL,
             leased_by = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = helix_ai._caller())

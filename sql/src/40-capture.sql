@@ -209,7 +209,10 @@ BEGIN
                     -- alone can't be trusted here.
                     WHEN helix_ai.derived_value.status = 'deleted' THEN 'pending'::helix_ai.pseudo_column_status
                     WHEN helix_ai.derived_value.source_digest IS DISTINCT FROM EXCLUDED.source_digest THEN
-                        CASE WHEN helix_ai.derived_value.status = 'ready' THEN 'stale'::helix_ai.pseudo_column_status ELSE 'pending'::helix_ai.pseudo_column_status END
+                        -- stale: there is a value, for older content (0.3.0:
+                        -- also a stale or failed one that has a value; 0.2.0
+                        -- made those pending, which means no value yet).
+                        CASE WHEN helix_ai.derived_value.value IS NOT NULL THEN 'stale'::helix_ai.pseudo_column_status ELSE 'pending'::helix_ai.pseudo_column_status END
                     ELSE helix_ai.derived_value.status
                 END,
                 source_digest = EXCLUDED.source_digest,
