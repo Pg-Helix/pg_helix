@@ -5,11 +5,47 @@ REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._holds(helix_ai.job, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._backfill_one(helix_ai.source, text, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._row_lookup_sql(helix_ai.source, oid, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._columns_signature(oid, name[], name[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._columns_unchanged(text, oid, name[], name[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._guard_rewrite() FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.requeue_waiting(bigint, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.backfill(bigint, integer, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer, boolean) TO PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._lease_live(helix_ai.job, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.check_consistency(bigint) FROM PUBLIC;
+
+CREATE EVENT TRIGGER helix_ai_guard_ddl ON ddl_command_end
+    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA', 'ALTER TRIGGER', 'ALTER TYPE')
+    EXECUTE FUNCTION helix_ai._guard_ddl();
+CREATE EVENT TRIGGER helix_ai_guard_rewrite ON table_rewrite
+    EXECUTE FUNCTION helix_ai._guard_rewrite();
+
+-- 0.2.0 registered unlogged tables too, which a crash empties with no row
+-- trigger firing; 0.3.0 refuses them, and any later ALTER of them.
+DO $$
+DECLARE
+    v_line text;
+BEGIN
+    FOR v_line IN
+        SELECT format('source %s (%I.%I)', s.id, s.schema_name, s.table_name)
+        FROM helix_ai.source s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name AND c.relkind IN ('r', 'p')
+        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
+                      WHERE pc.oid IN (SELECT c.oid UNION SELECT relid FROM pg_catalog.pg_partition_tree(c.oid))
+                        AND pc.relpersistence <> 'p')
+        ORDER BY s.id
+    LOOP
+        RAISE WARNING 'helix upgrade: % is an unlogged table (or has an unlogged partition): a crash empties it while its values stay', v_line
+            USING HINT = 'Make it logged: ALTER TABLE ... SET LOGGED.';
+    END LOOP;
+END $$;
+
+-- Registrations made before 0.3.0: their columns as they are now.
+UPDATE helix_ai.source s
+SET columns_signature = helix_ai._columns_signature(c.oid, s.key_columns, s.tracked_columns)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = s.schema_name AND c.relname = s.table_name AND c.relkind IN ('r', 'p');
 
 -- Functions this upgrade adds belong to the role running it. Give them to
 -- helix_ai's owner now, as the post-install ownership script would: helix's

@@ -35,6 +35,12 @@ BEGIN
 END $$;
 DROP FUNCTION helix_ai.backfill(bigint, integer);
 
+-- The schema-change guard (0.3.0): what each registration's digest covers,
+-- and ALTER TRIGGER among its commands (an event trigger's tags cannot be
+-- altered: it is created again after the functions).
+ALTER TABLE helix_ai.source ADD COLUMN columns_signature text;
+DROP EVENT TRIGGER helix_ai_guard_ddl;
+
 CREATE OR REPLACE FUNCTION helix_ai.version() RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE RETURN '0.3.0';
 
 
@@ -135,6 +141,59 @@ AS $$
                     OR (NOT c.relforcerowsecurity AND pg_catalog.pg_has_role(r.oid, c.relowner, 'USAGE')))), false)
     FROM pg_catalog.pg_class c, pg_catalog.pg_roles r
     WHERE c.oid = p_relid AND r.rolname = current_user
+$$;
+
+
+-- _columns_signature (0.3.0): the columns a registration's digest covers
+-- (every column for the whole row, p_tracked NULL; else the key and
+-- tracked columns), as a JSON array: each column's number, type (as an
+-- OID and as a name), typmod, an enum's labels, a generated column's
+-- expression. A change to these (a column added or dropped, a type
+-- changed, an enum label renamed, a new generation expression) changes what
+-- existing rows hold, or how they hash, with no row trigger firing: the
+-- schema-change guard refuses it (see _columns_unchanged). Column names
+-- are left out: renaming a key or tracked column is refused on its own, and
+-- renaming another column changes nothing.
+CREATE OR REPLACE FUNCTION helix_ai._columns_signature(p_relid oid, p_key name[], p_tracked name[])
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+               'n', a.attnum, 'oid', a.atttypid, 'mod', a.atttypmod, 'type', format_type(a.atttypid, a.atttypmod),
+               'labels', (SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_enum e
+                          WHERE e.enumtypid IN (a.atttypid, t.typelem, t.typbasetype)),
+               'expr', CASE WHEN a.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END)
+             ORDER BY a.attnum), '[]')::text
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped
+      AND (p_tracked IS NULL OR a.attname = ANY (p_key || p_tracked))
+$$;
+
+
+-- _columns_unchanged (0.3.0): do a registration's covered columns still
+-- match p_stored, a _columns_signature? The same columns, each with the
+-- same typmod and generation expression, the same type by OID or by name
+-- (a renamed type keeps its OID; a dump and restore keeps its name), and
+-- every stored enum label still there (adding a label changes no row).
+CREATE OR REPLACE FUNCTION helix_ai._columns_unchanged(p_stored text, p_relid oid, p_key name[], p_tracked name[])
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    WITH s AS (SELECT * FROM jsonb_to_recordset(p_stored::jsonb) AS x(n int, oid oid, mod int, type text, labels jsonb, expr text)),
+         c AS (SELECT * FROM jsonb_to_recordset(helix_ai._columns_signature(p_relid, p_key, p_tracked)::jsonb)
+                          AS x(n int, oid oid, mod int, type text, labels jsonb, expr text))
+    SELECT (SELECT array_agg(n ORDER BY n) FROM s) IS NOT DISTINCT FROM (SELECT array_agg(n ORDER BY n) FROM c)
+       AND NOT EXISTS (SELECT 1 FROM s JOIN c USING (n)
+                       WHERE s.mod <> c.mod
+                          OR (s.oid <> c.oid AND s.type <> c.type)
+                          OR NOT coalesce(c.labels @> s.labels, s.labels IS NULL)
+                          OR s.expr IS DISTINCT FROM c.expr)
 $$;
 
 
@@ -410,6 +469,15 @@ BEGIN
         RAISE EXCEPTION 'helix: insufficient privilege on %.% to register it (TRIGGER privilege required)', p_schema, p_table;
     END IF;
 
+    -- Only ordinary (permanent) tables (0.3.0): an unlogged table is
+    -- emptied after a crash and a temporary one with its session, with no
+    -- row trigger firing, while helix's values and jobs stay.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+               WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
+                 AND c.relpersistence <> 'p') THEN
+        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition): only permanent tables can be registered', p_schema, p_table;
+    END IF;
+
     -- Register a partitioned table, not its partitions: the capture trigger
     -- is cloned onto every partition. A partition registered directly in
     -- 0.1.0 stays usable.
@@ -473,8 +541,9 @@ BEGIN
     -- "current transaction is aborted" instead of finding the row --
     -- fixed here, once, for every caller, rather than requiring a
     -- SAVEPOINT in each one.
-    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version, tracked_columns)
-    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version, v_tracked)
+    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version, tracked_columns, columns_signature)
+    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version, v_tracked,
+            helix_ai._columns_signature(v_relid, v_key_columns, v_tracked))
     ON CONFLICT (tenant, schema_name, table_name, model_id, model_revision, pipeline_version) DO NOTHING
     RETURNING id INTO v_id;
 
@@ -1724,6 +1793,12 @@ AS $$
     SELECT format('registered table %I.%I (source %s) no longer exists', r.schema_name, r.table_name, r.id)
     FROM registered r WHERE r.relid IS NULL
     UNION ALL
+    -- 0.3.0: no record of the columns it covers (restored from an older
+    -- dump, say), so the schema-change guard cannot check them.
+    SELECT format('registered table %I.%I (source %s) has no record of the columns it covers: run helix_post_install_ownership.sql again', s.schema_name, s.table_name, s.id)
+    FROM helix_ai.source s JOIN registered r ON r.id = s.id
+    WHERE r.relid IS NOT NULL AND s.columns_signature IS NULL
+    UNION ALL
     -- Rows that admit every role (0.3.0): an upgrade from 0.1.0 adds them so
     -- that nothing stops working; they should be replaced.
     SELECT format('tenant %L admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row', m.tenant)
@@ -2072,13 +2147,44 @@ DECLARE
     s       record;
     v_pk      name[];
     v_gone    name[];
+    v_tenant  text;
     v_part    regclass;
     v_problem text;
 BEGIN
     FOR c IN
         SELECT DISTINCT d.command_tag, d.object_type, d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
-        WHERE d.object_type IN ('table', 'table column', 'schema')
+        WHERE d.object_type IN ('table', 'table column', 'schema', 'trigger', 'type')
     LOOP
+        -- A type's change (an enum label renamed, say) can change the text
+        -- of rows that use it with no row trigger firing (0.3.0): check
+        -- every registration's covered columns.
+        IF c.object_type = 'type' THEN
+            SELECT format('%I.%I', src.schema_name, src.table_name) INTO v_problem
+            FROM helix_ai.source src
+            JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+            JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name AND rel.relkind IN ('r', 'p')
+            WHERE src.columns_signature IS NOT NULL
+              AND NOT helix_ai._columns_unchanged(src.columns_signature, rel.oid, src.key_columns, src.tracked_columns)
+            LIMIT 1;
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: % is registered and uses type %: this change would change its rows'' content with no row trigger firing', v_problem, c.objid::regtype
+                    USING HINT = 'Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.';
+            END IF;
+            CONTINUE;
+        END IF;
+        -- helix's triggers keep their names (0.3.0): the guards find them by
+        -- name, and one renamed could later be dropped unnoticed.
+        IF c.object_type = 'trigger' THEN
+            SELECT format('%s on %s', t.tgname, t.tgrelid::regclass) INTO v_problem
+            FROM pg_catalog.pg_trigger t
+            WHERE t.oid = c.objid
+              AND ((t.tgfoid = 'helix_ai._capture_change()'::regprocedure AND t.tgname <> 'helix_ai_capture')
+                   OR (t.tgfoid = 'helix_ai._reject_truncate()'::regprocedure AND t.tgname <> 'helix_ai_no_truncate'));
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: trigger % is one of helix''s: it cannot be renamed', v_problem;
+            END IF;
+            CONTINUE;
+        END IF;
         -- A table with helix's own capture trigger that no registration
         -- finds by its current name was renamed or moved: capture would
         -- stop. (For ALTER SCHEMA, every such table in the schema.)
@@ -2091,18 +2197,21 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM helix_ai.source src WHERE src.schema_name = n.nspname AND src.table_name = rel.relname)
         LIMIT 1;
         IF v_part IS NOT NULL THEN
-            RAISE EXCEPTION 'helix: % is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported in 0.2.0', v_part;
+            RAISE EXCEPTION 'helix: % is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported', v_part;
         END IF;
         CONTINUE WHEN c.object_type = 'schema';
 
         -- Registrations of this table, or of a table it is a partition of,
         -- whose table still has helix's own capture trigger.
         FOR s IN
-            SELECT src.id, src.schema_name, src.table_name, src.key_columns, src.tracked_columns, rel.oid AS relid, rel.relkind
+            SELECT src.id, src.tenant, src.schema_name, src.table_name, src.key_columns, src.tracked_columns, src.columns_signature,
+                   rel.oid AS relid, rel.relkind
             FROM helix_ai.source src
             JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
             JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
-            WHERE (rel.oid = c.objid OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(c.objid)))
+            WHERE (rel.oid = c.objid
+                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(c.objid))
+                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.objid)))
               AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
                           WHERE t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0)
             ORDER BY src.id
@@ -2115,16 +2224,42 @@ BEGIN
             WHERE con.conrelid = s.relid AND con.contype = 'p';
             IF v_pk IS DISTINCT FROM s.key_columns THEN
                 RAISE EXCEPTION 'helix: %.% is registered: its primary key must stay (%)', s.schema_name, s.table_name, s.key_columns
-                    USING HINT = 'Changing a registered table''s key, or renaming a key column, is not supported in 0.2.0.';
+                    USING HINT = 'Changing a registered table''s key, or renaming a key column, is not supported.';
             END IF;
             SELECT array_agg(col) INTO v_gone FROM unnest(s.tracked_columns) AS col
             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
                               WHERE a.attrelid = s.relid AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped);
             IF v_gone IS NOT NULL THEN
                 RAISE EXCEPTION 'helix: %.% is registered: tracked column(s) % must stay', s.schema_name, s.table_name, v_gone
-                    USING HINT = 'Renaming or dropping a tracked column is not supported in 0.2.0.';
+                    USING HINT = 'Renaming or dropping a tracked column is not supported.';
             END IF;
             PERFORM helix_ai._key_types(s.relid, s.key_columns);
+            -- What the digest covers must not change under existing rows
+            -- (0.3.0): a column added to or dropped from a whole-row
+            -- registration, or a covered column's type or generation
+            -- expression changed, would leave every value computed from
+            -- other content, with no row trigger firing.
+            IF s.columns_signature IS NULL THEN
+                -- No record yet (restored from an older dump, say): take the
+                -- columns as they are now.
+                v_tenant := current_setting('helix.tenant', true);
+                PERFORM set_config('helix.tenant', s.tenant, true);
+                UPDATE helix_ai.source SET columns_signature = helix_ai._columns_signature(s.relid, s.key_columns, s.tracked_columns)
+                WHERE id = s.id;
+                PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+            ELSIF NOT helix_ai._columns_unchanged(s.columns_signature, s.relid, s.key_columns, s.tracked_columns) THEN
+                RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
+                    s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
+                    USING HINT = CASE WHEN s.tracked_columns IS NULL
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.'
+                                      ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
+            END IF;
+            -- Permanent tables only (0.3.0): see register_source.
+            IF EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
+                       WHERE pc.oid IN (SELECT s.relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(s.relid))
+                         AND pc.relpersistence <> 'p') THEN
+                RAISE EXCEPTION 'helix: %.% is registered: it and its partitions must stay permanent tables (not unlogged)', s.schema_name, s.table_name;
+            END IF;
             -- ALTER TABLE ... DISABLE TRIGGER (or a replica-only or changed
             -- helix trigger) would let changes through uncaptured.
             SELECT format('%s on %s %s', t.tgname, t.tgrelid::regclass, helix_ai._trigger_problem(t)) INTO v_problem
@@ -2144,6 +2279,38 @@ BEGIN
             END IF;
         END LOOP;
     END LOOP;
+END;
+$$;
+
+
+-- _guard_rewrite (0.3.0): an ALTER that rewrites a registered table (a
+-- generated column's new expression, a column added with a volatile
+-- default, a type change, ...) can change rows with no row trigger firing,
+-- so it is refused. Fired once per table rewritten.
+CREATE OR REPLACE FUNCTION helix_ai._guard_rewrite()
+RETURNS event_trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+DECLARE
+    v_table regclass := pg_catalog.pg_event_trigger_table_rewrite_oid();
+    v_registered regclass;
+BEGIN
+    SELECT rel.oid::regclass INTO v_registered
+    FROM helix_ai.source src
+    JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+    JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
+    WHERE (rel.oid = v_table OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(v_table)))
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+                  WHERE t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0)
+    LIMIT 1;
+    -- SET LOGGED keeps every row's content (reason 1 alone: persistence;
+    -- SET UNLOGGED is refused after the command, in _guard_ddl).
+    IF v_registered IS NOT NULL AND pg_catalog.pg_event_trigger_table_rewrite_reason() <> 1 THEN
+        RAISE EXCEPTION 'helix: % is registered: a change that rewrites the table (%) is not supported', v_registered, v_table
+            USING HINT = 'Rewriting a table can change its rows with no row trigger firing (a generated column''s expression, a column added with a volatile default, a type change).';
+    END IF;
 END;
 $$;
 
@@ -2209,11 +2376,47 @@ REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._holds(helix_ai.job, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._backfill_one(helix_ai.source, text, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._row_lookup_sql(helix_ai.source, oid, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._columns_signature(oid, name[], name[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._columns_unchanged(text, oid, name[], name[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai._guard_rewrite() FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.requeue_waiting(bigint, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.backfill(bigint, integer, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.backfill(bigint, integer, boolean) TO PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._lease_live(helix_ai.job, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai.check_consistency(bigint) FROM PUBLIC;
+
+CREATE EVENT TRIGGER helix_ai_guard_ddl ON ddl_command_end
+    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA', 'ALTER TRIGGER', 'ALTER TYPE')
+    EXECUTE FUNCTION helix_ai._guard_ddl();
+CREATE EVENT TRIGGER helix_ai_guard_rewrite ON table_rewrite
+    EXECUTE FUNCTION helix_ai._guard_rewrite();
+
+-- 0.2.0 registered unlogged tables too, which a crash empties with no row
+-- trigger firing; 0.3.0 refuses them, and any later ALTER of them.
+DO $$
+DECLARE
+    v_line text;
+BEGIN
+    FOR v_line IN
+        SELECT format('source %s (%I.%I)', s.id, s.schema_name, s.table_name)
+        FROM helix_ai.source s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name AND c.relkind IN ('r', 'p')
+        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
+                      WHERE pc.oid IN (SELECT c.oid UNION SELECT relid FROM pg_catalog.pg_partition_tree(c.oid))
+                        AND pc.relpersistence <> 'p')
+        ORDER BY s.id
+    LOOP
+        RAISE WARNING 'helix upgrade: % is an unlogged table (or has an unlogged partition): a crash empties it while its values stay', v_line
+            USING HINT = 'Make it logged: ALTER TABLE ... SET LOGGED.';
+    END LOOP;
+END $$;
+
+-- Registrations made before 0.3.0: their columns as they are now.
+UPDATE helix_ai.source s
+SET columns_signature = helix_ai._columns_signature(c.oid, s.key_columns, s.tracked_columns)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = s.schema_name AND c.relname = s.table_name AND c.relkind IN ('r', 'p');
 
 -- Functions this upgrade adds belong to the role running it. Give them to
 -- helix_ai's owner now, as the post-install ownership script would: helix's

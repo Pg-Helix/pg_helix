@@ -56,7 +56,10 @@ CREATE TABLE helix_ai.source (
     -- to any other column queues nothing and reaches no worker.
     tracked_columns  name[],
     -- The key backfill stopped at (0.3.0): the next call walks on from it.
-    backfill_after   jsonb
+    backfill_after   jsonb,
+    -- _columns_signature at registration (0.3.0): the schema-change guard
+    -- refuses changes to it.
+    columns_signature text
 );
 
 ALTER TABLE helix_ai.source ENABLE ROW LEVEL SECURITY;

@@ -213,6 +213,15 @@ BEGIN
         RAISE EXCEPTION 'helix: insufficient privilege on %.% to register it (TRIGGER privilege required)', p_schema, p_table;
     END IF;
 
+    -- Only ordinary (permanent) tables (0.3.0): an unlogged table is
+    -- emptied after a crash and a temporary one with its session, with no
+    -- row trigger firing, while helix's values and jobs stay.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+               WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
+                 AND c.relpersistence <> 'p') THEN
+        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition): only permanent tables can be registered', p_schema, p_table;
+    END IF;
+
     -- Register a partitioned table, not its partitions: the capture trigger
     -- is cloned onto every partition. A partition registered directly in
     -- 0.1.0 stays usable.
@@ -276,8 +285,9 @@ BEGIN
     -- "current transaction is aborted" instead of finding the row --
     -- fixed here, once, for every caller, rather than requiring a
     -- SAVEPOINT in each one.
-    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version, tracked_columns)
-    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version, v_tracked)
+    INSERT INTO helix_ai.source (tenant, schema_name, table_name, key_columns, model_id, model_revision, dims, metric, pipeline_version, tracked_columns, columns_signature)
+    VALUES (v_tenant, p_schema, p_table, v_key_columns, p_model_id, p_model_revision, p_dims, p_metric, p_pipeline_version, v_tracked,
+            helix_ai._columns_signature(v_relid, v_key_columns, v_tracked))
     ON CONFLICT (tenant, schema_name, table_name, model_id, model_revision, pipeline_version) DO NOTHING
     RETURNING id INTO v_id;
 

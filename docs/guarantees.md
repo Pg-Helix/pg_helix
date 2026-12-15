@@ -14,7 +14,7 @@ Each guarantee names the tests that check it on PostgreSQL 16, 17 and 18. A bare
 | Tenants are separate. Setting `helix.tenant` proves nothing: a role must be a member to register, refresh, write or read a tenant's rows. | `k6_tenant_membership`, `tenant_isolation` |
 | A worker sees only what it is granted: jobs of its granted tenants and models, and only the key and tracked columns. A grant for one model gives nothing for another. | `k7_scoped_workers`, `k3_worker_role_boundary`, `k3_get_job_input` |
 | Partitioned tables are captured, whichever partition a row is in. Rows that leave through a detached or dropped partition are marked `deleted`. | `k4_partitioned`, `k10_ddl_guard` |
-| Schema changes that would break capture are refused. | `k10_ddl_guard` |
+| Schema changes that would break capture, or change existing rows' content with no row trigger firing, are refused; only permanent tables can be registered. (The supported changes: [Setup](setup.md#schema-changes).) | `k10_ddl_guard`, `k16_ddl_guard_2` |
 | Existing rows can be queued, also while they are being changed or deleted: a deleted row is never queued or revived. Malformed embedding results are refused. | `k9_backfill_and_values`, `k14_backfill`, concurrency "backfill vs a concurrent delete / update / reinsert" (rows in a partition being detached are not queued: "backfill vs a concurrent DETACH PARTITION", where backfill waits for the detach) |
 | A misconfigured install is refused or reported. | `k8_check_install`, `ci/install-check.sh` |
 | A dump and restore keeps helix's registrations, values, jobs, members and grants. | `ci/install-check.sh` |

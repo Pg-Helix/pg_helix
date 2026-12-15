@@ -56,6 +56,12 @@ AS $$
     SELECT format('registered table %I.%I (source %s) no longer exists', r.schema_name, r.table_name, r.id)
     FROM registered r WHERE r.relid IS NULL
     UNION ALL
+    -- 0.3.0: no record of the columns it covers (restored from an older
+    -- dump, say), so the schema-change guard cannot check them.
+    SELECT format('registered table %I.%I (source %s) has no record of the columns it covers: run helix_post_install_ownership.sql again', s.schema_name, s.table_name, s.id)
+    FROM helix_ai.source s JOIN registered r ON r.id = s.id
+    WHERE r.relid IS NOT NULL AND s.columns_signature IS NULL
+    UNION ALL
     -- Rows that admit every role (0.3.0): an upgrade from 0.1.0 adds them so
     -- that nothing stops working; they should be replaced.
     SELECT format('tenant %L admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row', m.tenant)

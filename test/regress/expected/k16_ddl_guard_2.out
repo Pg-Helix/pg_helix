@@ -1,0 +1,130 @@
+-- Schema changes, continued (0.3.0). In 0.2.0 each refused change below
+-- went through: the row's content changed with no row trigger firing (a
+-- column added to a whole-row registration), a table could be emptied by
+-- a crash (unlogged), or helix's trigger could be renamed and then dropped
+-- unnoticed.
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k16', NULL);
+SET helix.tenant = 'k16';
+-- A whole-row registration: every column is part of the content.
+CREATE TABLE public.k16_whole (id int PRIMARY KEY, body text, extra text);
+SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
+ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
+HINT:  Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+ALTER TABLE public.k16_whole DROP COLUMN extra CASCADE;
+NOTICE:  drop cascades to view k16_whole_ai
+ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
+HINT:  Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+-- A default for new rows, or a column's new name, changes no existing
+-- row's content: allowed. So does renaming a type a column uses.
+ALTER TABLE public.k16_whole ALTER COLUMN body SET DEFAULT 'empty';
+ALTER TABLE public.k16_whole RENAME COLUMN extra TO more;
+CREATE TYPE public.k16_mood AS ENUM ('calm', 'busy');
+CREATE TABLE public.k16_typed (id int PRIMARY KEY, mood public.k16_mood);
+SELECT helix_ai.register_source('public', 'k16_typed', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+ALTER TYPE public.k16_mood RENAME TO k16_feeling;
+ALTER TABLE public.k16_typed ALTER COLUMN mood SET DEFAULT 'calm';
+-- A new enum label changes no row; renaming one changes every row that
+-- has it.
+ALTER TYPE public.k16_feeling ADD VALUE 'tired';
+ALTER TYPE public.k16_feeling RENAME VALUE 'calm' TO 'relaxed';
+ERROR:  helix: public.k16_typed is registered and uses type public.k16_feeling: this change would change its rows' content with no row trigger firing
+HINT:  Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 27 at RAISE
+-- With tracked columns, only the key and those columns count.
+CREATE TABLE public.k16_tracked (id int PRIMARY KEY, body text, words int GENERATED ALWAYS AS (length(body)) STORED, note text);
+SELECT helix_ai.register_source('public', 'k16_tracked', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body, words}') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+ALTER TABLE public.k16_tracked ADD COLUMN lang text;
+-- A change that rewrites the table can change rows with no row trigger
+-- firing (a generated column's new expression; here a volatile default).
+ALTER TABLE public.k16_tracked ADD COLUMN noise float DEFAULT random();
+ERROR:  helix: public.k16_tracked is registered: a change that rewrites the table (public.k16_tracked) is not supported
+HINT:  Rewriting a table can change its rows with no row trigger firing (a generated column's expression, a column added with a volatile default, a type change).
+CONTEXT:  PL/pgSQL function _guard_rewrite() line 17 at RAISE
+-- A tracked generated column's expression is part of what it covers: a
+-- new one changes every row (on PostgreSQL 18, with no rewrite for a
+-- virtual column), so dropping or changing it is refused.
+ALTER TABLE public.k16_tracked ALTER COLUMN words DROP EXPRESSION;
+ERROR:  helix: public.k16_tracked is registered: the columns its values are computed from must stay as they are (the key and tracked columns)
+HINT:  Changing the type or generation expression of a key or tracked column is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+-- Permanent tables only.
+CREATE UNLOGGED TABLE public.k16_unlogged (id int PRIMARY KEY);
+SELECT helix_ai.register_source('public', 'k16_unlogged', 'k16-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: public.k16_unlogged is unlogged or temporary (or has such a partition): only permanent tables can be registered
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 45 at RAISE
+ALTER TABLE public.k16_whole SET UNLOGGED;
+ERROR:  helix: public.k16_whole is registered: it and its partitions must stay permanent tables (not unlogged)
+CONTEXT:  PL/pgSQL function _guard_ddl() line 118 at RAISE
+CREATE TABLE public.k16_parts (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE public.k16_parts_1 PARTITION OF public.k16_parts FOR VALUES FROM (0) TO (10);
+SELECT helix_ai.register_source('public', 'k16_parts', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+CREATE UNLOGGED TABLE public.k16_parts_2 PARTITION OF public.k16_parts FOR VALUES FROM (10) TO (20);
+ERROR:  helix: public.k16_parts is registered: it and its partitions must stay permanent tables (not unlogged)
+CONTEXT:  PL/pgSQL function _guard_ddl() line 118 at RAISE
+-- A registered table made unlogged behind the guard's back (as 0.2.0
+-- allowed) can be made logged again: that rewrite keeps every row.
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
+ALTER EVENT TRIGGER helix_ai_guard_rewrite DISABLE;
+ALTER TABLE public.k16_typed SET UNLOGGED;
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
+ALTER EVENT TRIGGER helix_ai_guard_rewrite ENABLE;
+ALTER TABLE public.k16_typed SET LOGGED;
+CREATE TEMP TABLE k16_temp (id int PRIMARY KEY);
+DO $$
+BEGIN
+    PERFORM helix_ai.register_source(pg_my_temp_schema()::regnamespace::name, 'k16_temp', 'k16-model', 'rev1', 'pipeline-v1');
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE '%', regexp_replace(SQLERRM, 'pg_temp_\d+', 'pg_temp_<n>');
+END $$;
+NOTICE:  helix: pg_temp_<n>.k16_temp is unlogged or temporary (or has such a partition): only permanent tables can be registered
+-- helix's triggers keep their names; other triggers can be renamed.
+ALTER TRIGGER helix_ai_capture ON public.k16_whole RENAME TO k16_capture;
+ERROR:  helix: trigger k16_capture on public.k16_whole is one of helix's: it cannot be renamed
+CONTEXT:  PL/pgSQL function _guard_ddl() line 41 at RAISE
+ALTER TRIGGER helix_ai_no_truncate ON public.k16_whole RENAME TO k16_no_truncate;
+ERROR:  helix: trigger k16_no_truncate on public.k16_whole is one of helix's: it cannot be renamed
+CONTEXT:  PL/pgSQL function _guard_ddl() line 41 at RAISE
+CREATE FUNCTION public.k16_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+CREATE TRIGGER k16_mine AFTER INSERT ON public.k16_whole FOR EACH ROW EXECUTE FUNCTION public.k16_noop();
+ALTER TRIGGER k16_mine ON public.k16_whole RENAME TO k16_still_mine;
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.k16_whole'::regclass AND NOT tgisinternal ORDER BY 1;
+        tgname        
+----------------------
+ helix_ai_capture
+ helix_ai_no_truncate
+ k16_still_mine
+(3 rows)
+
+RESET helix.tenant;
+DROP TABLE public.k16_whole, public.k16_tracked, public.k16_unlogged, public.k16_parts, public.k16_typed CASCADE;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to view k16_typed_ai
+drop cascades to view k16_parts_ai
+drop cascades to view k16_tracked_ai
+drop cascades to view k16_whole_ai
+DROP TYPE public.k16_feeling;
+DROP FUNCTION public.k16_noop();
+DELETE FROM helix_ai.tenant_member WHERE tenant = 'k16';

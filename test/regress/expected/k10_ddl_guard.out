@@ -8,37 +8,37 @@ SELECT helix_ai.register_source('public', 'k10_docs', 'k10-model', 'rev1', 'pipe
 -- Refused: the key, a key column's name, a tracked column, the table's name.
 ALTER TABLE public.k10_docs DROP CONSTRAINT k10_docs_pkey;
 ERROR:  helix: public.k10_docs is registered: its primary key must stay ({id})
-HINT:  Changing a registered table's key, or renaming a key column, is not supported in 0.2.0.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 49 at RAISE
+HINT:  Changing a registered table's key, or renaming a key column, is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 83 at RAISE
 ALTER TABLE public.k10_docs RENAME COLUMN id TO doc_id;
 ERROR:  helix: public.k10_docs is registered: its primary key must stay ({id})
-HINT:  Changing a registered table's key, or renaming a key column, is not supported in 0.2.0.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 49 at RAISE
+HINT:  Changing a registered table's key, or renaming a key column, is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 83 at RAISE
 ALTER TABLE public.k10_docs RENAME COLUMN body TO content;
 ERROR:  helix: public.k10_docs is registered: tracked column(s) {body} must stay
-HINT:  Renaming or dropping a tracked column is not supported in 0.2.0.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 56 at RAISE
+HINT:  Renaming or dropping a tracked column is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 90 at RAISE
 ALTER TABLE public.k10_docs DROP COLUMN body CASCADE;
 NOTICE:  drop cascades to view k10_docs_ai
 ERROR:  helix: public.k10_docs is registered: tracked column(s) {body} must stay
-HINT:  Renaming or dropping a tracked column is not supported in 0.2.0.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 56 at RAISE
+HINT:  Renaming or dropping a tracked column is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 90 at RAISE
 ALTER TABLE public.k10_docs RENAME TO k10_documents;
-ERROR:  helix: public.k10_documents is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported in 0.2.0
-CONTEXT:  PL/pgSQL function _guard_ddl() line 26 at RAISE
+ERROR:  helix: public.k10_documents is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported
+CONTEXT:  PL/pgSQL function _guard_ddl() line 57 at RAISE
 CREATE SCHEMA k10_other;
 ALTER TABLE public.k10_docs SET SCHEMA k10_other;
-ERROR:  helix: k10_other.k10_docs is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported in 0.2.0
-CONTEXT:  PL/pgSQL function _guard_ddl() line 26 at RAISE
+ERROR:  helix: k10_other.k10_docs is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported
+CONTEXT:  PL/pgSQL function _guard_ddl() line 57 at RAISE
 -- Disabling or dropping helix's triggers would let changes through.
 ALTER TABLE public.k10_docs DISABLE TRIGGER helix_ai_capture;
 ERROR:  helix: public.k10_docs is registered: trigger helix_ai_capture on public.k10_docs is disabled
 HINT:  helix's triggers must stay enabled and unchanged while a table is registered.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 69 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 129 at RAISE
 ALTER TABLE public.k10_docs DISABLE TRIGGER ALL;
 ERROR:  helix: public.k10_docs is registered: trigger helix_ai_capture on public.k10_docs is disabled
 HINT:  helix's triggers must stay enabled and unchanged while a table is registered.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 69 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 129 at RAISE
 DROP TRIGGER helix_ai_capture ON public.k10_docs;
 ERROR:  helix: public.k10_docs is registered: its helix triggers cannot be dropped
 HINT:  helix's triggers must stay while a table is registered.
@@ -67,7 +67,7 @@ INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k10-b', 'helix_app'
 SET helix.tenant = 'k10-b';
 SELECT helix_ai.register_source('public', 'k10_docs', 'k10-model', 'rev1', 'pipeline-v1', p_columns => '{body}');
 ERROR:  helix: public.k10_docs is registered by another tenant: a table can be registered by one tenant only
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 73 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 82 at RAISE
 SELECT set_config('k10.source_id', :'k10_source_id', false) IS NOT NULL AS noted;
  noted 
 -------
@@ -174,7 +174,7 @@ SELECT status FROM helix_ai.derived_value WHERE source_id = :k10_pt_source_id AN
 (1 row)
 
 -- Unrelated changes leave the values alone (no reconciliation runs).
-ALTER TABLE public.k10_pt ADD COLUMN note text;
+ALTER TABLE public.k10_pt ALTER COLUMN body SET DEFAULT 'none';
 DROP TABLE public.k10_pt_4a;
 -- Renaming the schema of a registered table is refused too.
 CREATE SCHEMA k10_s;
@@ -187,8 +187,8 @@ SELECT helix_ai.register_source('k10_s', 't', 'k10-model', 'rev1', 'pipeline-v1'
 (1 row)
 
 ALTER SCHEMA k10_s RENAME TO k10_s2;
-ERROR:  helix: k10_s2.t is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported in 0.2.0
-CONTEXT:  PL/pgSQL function _guard_ddl() line 26 at RAISE
+ERROR:  helix: k10_s2.t is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported
+CONTEXT:  PL/pgSQL function _guard_ddl() line 57 at RAISE
 REVOKE ALL ON SCHEMA k10_s FROM helix_owner;
 DROP SCHEMA k10_s CASCADE;
 NOTICE:  drop cascades to 2 other objects

@@ -133,17 +133,28 @@ A partition registered on its own in 0.1.0 keeps working, and its parent cannot 
 
 ## Schema changes
 
-While a table is registered, an event trigger refuses these changes:
+Only permanent tables can be registered: an unlogged table is emptied after a crash, and a temporary one with its session, with no row trigger firing.
 
-- changing or dropping its primary key;
-- renaming a key column;
-- renaming or dropping a tracked column;
-- renaming the table, moving it to another schema, or renaming its schema;
-- disabling or dropping helix's triggers.
+While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TABLE`, `ALTER SCHEMA`, `ALTER TRIGGER` and `ALTER TYPE`, and every table rewrite:
 
-A key column's type cannot change while `<table>_ai` uses it.
+| Change | |
+|---|---|
+| Change or drop the primary key, rename a key column | refused |
+| Rename or drop a tracked column | refused |
+| Add or drop a column, when a registration of the table covers the whole row (no `p_columns`) | refused: every row's content changes with no row trigger firing |
+| Change the type or generation expression (or drop the expression) of a column the values are computed from | refused |
+| Rename a label of an enum type a covered column uses | refused |
+| Any change that rewrites the table: a generated column's new expression, a column added with a volatile default, a type change | refused (except `SET LOGGED`) |
+| Rename the table, move it to another schema, rename its schema | refused |
+| Disable, drop or rename helix's triggers | refused |
+| Make the table, or a partition, unlogged | refused |
+| Add a column (constant or no default) or drop one that no registration of the table covers, rename a column that is not a key or tracked one, change a default, add an index or constraint, rename a type, add an enum label | allowed |
+| Create, attach, detach or drop a partition | allowed (see [Partitioned tables](#partitioned-tables)) |
+| Drop the table | allowed: its registrations, values and jobs are removed |
 
-Other changes, such as adding a column, work as usual. Dropping a registered table removes its registrations, values and jobs.
+A column used by `<table>_ai` cannot be dropped or change its type without dropping the view, which helix does not support. A registration's covered columns cannot be changed in place: the extension owner can remove a registration (`DELETE FROM helix_ai.source WHERE id = ...`, which removes its values and jobs), then register the table again with `p_columns`. (`unregister_source` is planned.)
+
+After a dump and restore, run the post-install ownership script, as the restore steps say: it also stores again what each registration covers.
 
 ## Backup and restore
 

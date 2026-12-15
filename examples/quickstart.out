@@ -22,6 +22,7 @@ CREATE EXTENSION
 -- (also installed at $(pg_config --sharedir)/extension/).
 \set ECHO none
 DO
+DO
 GRANT USAGE ON SCHEMA helix_ai TO helix_worker;
 GRANT
 GRANT EXECUTE ON FUNCTION helix_ai.claim_job(text, integer, integer) TO helix_worker;

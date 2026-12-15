@@ -30,3 +30,9 @@ BEGIN
     END IF;
 END $$;
 DROP FUNCTION helix_ai.backfill(bigint, integer);
+
+-- The schema-change guard (0.3.0): what each registration's digest covers,
+-- and ALTER TRIGGER among its commands (an event trigger's tags cannot be
+-- altered: it is created again after the functions).
+ALTER TABLE helix_ai.source ADD COLUMN columns_signature text;
+DROP EVENT TRIGGER helix_ai_guard_ddl;

@@ -45,9 +45,11 @@ CREATE POLICY source_owner_deletes ON helix_ai.source FOR DELETE
     USING (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai'));
 
 CREATE EVENT TRIGGER helix_ai_guard_ddl ON ddl_command_end
-    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA')
+    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA', 'ALTER TRIGGER', 'ALTER TYPE')
     EXECUTE FUNCTION helix_ai._guard_ddl();
 
+CREATE EVENT TRIGGER helix_ai_guard_rewrite ON table_rewrite
+    EXECUTE FUNCTION helix_ai._guard_rewrite();
 CREATE EVENT TRIGGER helix_ai_guard_drop ON sql_drop
     EXECUTE FUNCTION helix_ai._guard_drop();
 

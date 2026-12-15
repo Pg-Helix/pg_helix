@@ -45,7 +45,13 @@ $PSQL -d helix_dump_src -c "SET helix.tenant = 'demo';
     CREATE TABLE public.parts_1 PARTITION OF public.parts FOR VALUES FROM (0) TO (100);
     SELECT helix_ai.register_source('public', 'parts', 'embed-demo', 'rev1', 'pipeline-v1');
     CREATE TABLE public.parts_2 PARTITION OF public.parts FOR VALUES FROM (100) TO (200);
-    INSERT INTO public.parts VALUES (1, 'a'), (150, 'b');" > /dev/null
+    INSERT INTO public.parts VALUES (1, 'a'), (150, 'b');
+    CREATE TYPE public.mood AS ENUM ('calm', 'busy');
+    CREATE TABLE public.owners (id int PRIMARY KEY);
+    CREATE TABLE public.moods (id int PRIMARY KEY, mood public.mood, owner_id int REFERENCES public.owners);
+    SELECT helix_ai.register_source('public', 'moods', 'embed-demo', 'rev1', 'pipeline-v1');
+    ALTER TABLE public.moods ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY moods_all ON public.moods USING (true);" > /dev/null
 before=$(counts helix_dump_src)
 pg_dump -Fc -d helix_dump_src -f "$tmp/helix.dump"
 createdb helix_dump_dst
@@ -71,6 +77,17 @@ guards=$(psql -X -At -d helix_dump_dst -c "SELECT count(*) FROM pg_trigger WHERE
     AND tgrelid IN ('public.parts'::regclass, 'public.parts_1'::regclass, 'public.parts_2'::regclass)")
 [ "$guards" = "3" ] || fail "restored partitioned table has $guards TRUNCATE guards, not 3"
 $PSQL -d helix_dump_dst -c "SET helix.tenant = 'demo'; INSERT INTO public.parts VALUES (160, 'c')"
+# The schema-change guard after a restore (0.3.0): the restore itself (a
+# foreign key, row-level security, an enum with a new OID, all added after
+# the triggers) went through above; a harmless change goes through, and
+# adding a column to a whole-row registration does not.
+[ "$(psql -X -At -d helix_dump_dst -c "SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.moods'::regclass AND contype = 'f'")" = 1 ] \
+    || fail "the restored registered table lost its foreign key" 
+$PSQL -d helix_dump_dst -c "ALTER TABLE public.moods ALTER COLUMN mood SET DEFAULT 'calm'" > /dev/null \
+    || fail "a harmless ALTER of a restored registered table was refused"
+if $PSQL -d helix_dump_dst -c "ALTER TABLE public.moods ADD COLUMN note text" > /dev/null 2>&1; then
+    fail "after the restore, adding a column to a whole-row registration went through"
+fi
 dropdb helix_dump_src
 dropdb helix_dump_dst
 echo "dump/restore ok: $after kept, ownership reported then fixed, capture works"
