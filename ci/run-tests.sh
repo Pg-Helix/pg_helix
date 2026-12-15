@@ -40,3 +40,10 @@ echo "worker ok: 5 of 5 notes ready ($(grep -c 'publish_result: ok$' /tmp/worker
 app=$(su postgres -c "psql -h /tmp -X -q -At -v ON_ERROR_STOP=1 -d helix_worker_demo -c \"CREATE ROLE demo_app NOLOGIN; GRANT helix_app TO demo_app; GRANT SELECT ON public.notes TO demo_app\" -c \"SET ROLE demo_app\" -c \"SET helix.tenant = 'demo'\" -c \"SELECT helix_ai.request_refresh(s.id, '{\\\"id\\\": 1}') IS NOT NULL FROM helix_ai.source s WHERE s.table_name = 'notes'\" -c \"SELECT count(*) FROM public.notes_ai WHERE ai_status IS NOT NULL\"" | tr '\n' ' ')
 [ "$app" = "t 5 " ] || { echo "app role check FAILED: '$app'"; exit 1; }
 echo "app role ok: refresh and <table>_ai read with helix_app's grants"
+# Randomized state-machine check (0.3.0): thousands of random writes,
+# refreshes, backfills and worker steps, with check_consistency() empty
+# after each. A failure names its seed and step.
+su postgres -c "cd /build && createdb -h /tmp helix_fuzz && psql -h /tmp -X -q -At -v ON_ERROR_STOP=1 -d helix_fuzz -f ci/fuzz.sql > /tmp/fuzz.log 2>&1" \
+    || { tail -5 /tmp/fuzz.log; echo "fuzz FAILED"; exit 1; }
+[ "$(grep -c '^seed .* ok (' /tmp/fuzz.log)" = 5 ] || { cat /tmp/fuzz.log; echo "fuzz FAILED: not every seed ran"; exit 1; }
+echo "fuzz ok: $(grep -c '^seed .* ok (' /tmp/fuzz.log) seeds x 2000 steps, check_consistency() empty after every step"
