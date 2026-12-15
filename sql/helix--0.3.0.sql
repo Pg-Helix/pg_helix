@@ -781,6 +781,13 @@ BEGIN
         BEGIN
             PERFORM helix_ai._create_enriched_view(v_id);
         EXCEPTION WHEN duplicate_table OR unique_violation THEN
+            -- In READ COMMITTED the advisory lock above has already let a
+            -- concurrent registration commit, and the check saw it: the view
+            -- is one a removed registration left behind.
+            IF current_setting('transaction_isolation') = 'read committed' THEN
+                RAISE EXCEPTION '%', format('helix: %I.%I already exists, left by a registration that was removed', p_schema, p_table || '_ai')
+                    USING HINT = 'Drop that view, then register again (in one transaction with the removal, so no write meets the table unregistered).';
+            END IF;
             RAISE EXCEPTION USING ERRCODE = 'serialization_failure',
                 MESSAGE = format('helix: %I.%I was registered at the same time by another transaction; retry', p_schema, p_table);
         END;
@@ -1838,7 +1845,16 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, helix_ai, pg_temp
 AS $$
+DECLARE
+    v_job helix_ai.job;
 BEGIN
+    -- Lock the job first, then check the lease in real time: a lock waited
+    -- for can outlast the lease (0.3.0).
+    SELECT * INTO v_job FROM helix_ai.job WHERE job_id = p_job_id FOR UPDATE;
+    IF NOT FOUND OR v_job.completed_at IS NOT NULL OR v_job.dead_letter
+       OR NOT helix_ai._lease_live(v_job, p_lease_epoch) OR NOT helix_ai._may_work(v_job.tenant, v_job.target_model) THEN
+        RETURN false;
+    END IF;
     UPDATE helix_ai.job j
     SET last_error = left(p_error, 10000),
         -- Ends the failing worker's lease: its epoch no longer publishes,
@@ -1848,10 +1864,8 @@ BEGIN
         leased_by = NULL,
         available_at = pg_catalog.clock_timestamp()
             + make_interval(secs => least(greatest(coalesce(p_retry_after_seconds, 30), 0), 86400))
-    WHERE j.job_id = p_job_id AND j.completed_at IS NULL AND NOT j.dead_letter
-      AND helix_ai._lease_live(j, p_lease_epoch)
-      AND helix_ai._may_work(j.tenant, j.target_model);
-    RETURN FOUND;
+    WHERE j.job_id = p_job_id;
+    RETURN true;
 END;
 $$;
 
@@ -2536,7 +2550,7 @@ BEGIN
                 RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
                     s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
                     USING HINT = CASE WHEN s.tracked_columns IS NULL
-                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.'
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
                                       ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
             END IF;
             -- Permanent tables only (0.3.0): see register_source.

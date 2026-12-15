@@ -15,12 +15,12 @@ SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pip
 
 ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
 ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.
+HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
 CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
 ALTER TABLE public.k16_whole DROP COLUMN extra CASCADE;
 NOTICE:  drop cascades to view k16_whole_ai
 ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.
+HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
 CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
 -- A default for new rows, or a column's new name, changes no existing
 -- row's content: allowed. So does renaming a type a column uses.
@@ -43,6 +43,35 @@ ALTER TYPE public.k16_feeling RENAME VALUE 'calm' TO 'relaxed';
 ERROR:  helix: public.k16_typed is registered and uses type public.k16_feeling: this change would change its rows' content with no row trigger firing
 HINT:  Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.
 CONTEXT:  PL/pgSQL function _guard_ddl() line 27 at RAISE
+-- To add a column, replace the whole-row registration with one that has
+-- p_columns, in one transaction. Removing it alone leaves <table>_ai,
+-- which a new registration reports clearly.
+SELECT id AS k16_whole_id FROM helix_ai.source WHERE table_name = 'k16_whole' \gset
+BEGIN;
+DELETE FROM helix_ai.source WHERE id = :k16_whole_id;
+SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body}');
+ERROR:  helix: public.k16_whole_ai already exists, left by a registration that was removed
+HINT:  Drop that view, then register again (in one transaction with the removal, so no write meets the table unregistered).
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 158 at RAISE
+ROLLBACK;
+BEGIN;
+DROP VIEW public.k16_whole_ai;
+DELETE FROM helix_ai.source WHERE id = :k16_whole_id;
+SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS replaced;
+ replaced 
+----------
+ t
+(1 row)
+
+COMMIT;
+ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
+INSERT INTO public.k16_whole (id, body) VALUES (1, 'captured');
+SELECT dv.status FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id WHERE s.table_name = 'k16_whole';
+ status  
+---------
+ pending
+(1 row)
+
 -- With tracked columns, only the key and those columns count.
 CREATE TABLE public.k16_tracked (id int PRIMARY KEY, body text, words int GENERATED ALWAYS AS (length(body)) STORED, note text);
 SELECT helix_ai.register_source('public', 'k16_tracked', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body, words}') IS NOT NULL AS registered;
