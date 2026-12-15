@@ -47,10 +47,17 @@ SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev1', 'pipel
 -- by later registrations: it still shows rev1's published value.
 SELECT ai_status, ai_value FROM public.revcheck_ai WHERE id = 1;
 
--- A column added after the first registration must not break a later
--- binding for the same table.
+-- Adding a column to a table registered for the whole row is refused
+-- (0.3.0: it changes every row's content).
 ALTER TABLE public.revcheck ADD COLUMN lang text;
-SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev3', 'pipeline-v1', 4, 'cosine') IS NOT NULL AS rev3_registered_after_column_add;
+-- A column added after the first registration must not break a later
+-- binding for the same table (here registered with tracked columns, which
+-- lets a column be added).
+CREATE TABLE public.revcheck_tracked (id bigint PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'revcheck_tracked', 'embed-v1', 'rev1', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS tracked_rev1;
+ALTER TABLE public.revcheck_tracked ADD COLUMN lang text;
+SELECT helix_ai.register_source('public', 'revcheck_tracked', 'embed-v1', 'rev3', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS rev3_registered_after_column_add;
+DROP TABLE public.revcheck_tracked CASCADE;
 
 -- One table = one tenant's registration: a second tenant registering the
 -- same table fails loudly instead of repointing revcheck_ai at its own

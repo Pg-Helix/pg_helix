@@ -76,3 +76,18 @@ END $$;
 -- manages, scoped to the specific application role(s) that will create
 -- registered tables (see ADR-0006's note on ALTER DEFAULT PRIVILEGES
 -- needing FOR ROLE <app role>, not the installer's own role).
+
+-- What each registration covers (0.3.0 on), stored again: a dump and
+-- restore gives types new OIDs, and an older dump has no record of it.
+DO $$
+BEGIN
+    IF to_regprocedure('helix_ai._columns_signature(oid, name[], name[])') IS NOT NULL THEN
+        EXECUTE $q$
+            UPDATE helix_ai.source s
+            SET columns_signature = helix_ai._columns_signature(c.oid, s.key_columns, s.tracked_columns)
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = s.schema_name AND c.relname = s.table_name AND c.relkind IN ('r', 'p')
+              AND s.columns_signature IS DISTINCT FROM helix_ai._columns_signature(c.oid, s.key_columns, s.tracked_columns)
+        $q$;
+    END IF;
+END $$;

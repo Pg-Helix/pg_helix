@@ -86,7 +86,7 @@ INSERT INTO public.k10_pt VALUES (31, 'deep');
 ALTER TABLE public.k10_pt_4 DETACH PARTITION public.k10_pt_4a;
 SELECT status FROM helix_ai.derived_value WHERE source_id = :k10_pt_source_id AND source_key = '{"id": "31"}';
 -- Unrelated changes leave the values alone (no reconciliation runs).
-ALTER TABLE public.k10_pt ADD COLUMN note text;
+ALTER TABLE public.k10_pt ALTER COLUMN body SET DEFAULT 'none';
 DROP TABLE public.k10_pt_4a;
 
 -- Renaming the schema of a registered table is refused too.

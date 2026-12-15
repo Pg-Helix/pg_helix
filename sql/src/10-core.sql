@@ -108,3 +108,58 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai._reads_all_rows(oid) FROM PUBLIC;
+
+-- _columns_signature (0.3.0): the columns a registration's digest covers
+-- (every column for the whole row, p_tracked NULL; else the key and
+-- tracked columns), as a JSON array: each column's number, type (as an
+-- OID and as a name), typmod, an enum's labels, a generated column's
+-- expression. A change to these (a column added or dropped, a type
+-- changed, an enum label renamed, a new generation expression) changes what
+-- existing rows hold, or how they hash, with no row trigger firing: the
+-- schema-change guard refuses it (see _columns_unchanged). Column names
+-- are left out: renaming a key or tracked column is refused on its own, and
+-- renaming another column changes nothing.
+CREATE OR REPLACE FUNCTION helix_ai._columns_signature(p_relid oid, p_key name[], p_tracked name[])
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+               'n', a.attnum, 'oid', a.atttypid, 'mod', a.atttypmod, 'type', format_type(a.atttypid, a.atttypmod),
+               'labels', (SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_enum e
+                          WHERE e.enumtypid IN (a.atttypid, t.typelem, t.typbasetype)),
+               'expr', CASE WHEN a.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END)
+             ORDER BY a.attnum), '[]')::text
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped
+      AND (p_tracked IS NULL OR a.attname = ANY (p_key || p_tracked))
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._columns_signature(oid, name[], name[]) FROM PUBLIC;
+
+-- _columns_unchanged (0.3.0): do a registration's covered columns still
+-- match p_stored, a _columns_signature? The same columns, each with the
+-- same typmod and generation expression, the same type by OID or by name
+-- (a renamed type keeps its OID; a dump and restore keeps its name), and
+-- every stored enum label still there (adding a label changes no row).
+CREATE OR REPLACE FUNCTION helix_ai._columns_unchanged(p_stored text, p_relid oid, p_key name[], p_tracked name[])
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    WITH s AS (SELECT * FROM jsonb_to_recordset(p_stored::jsonb) AS x(n int, oid oid, mod int, type text, labels jsonb, expr text)),
+         c AS (SELECT * FROM jsonb_to_recordset(helix_ai._columns_signature(p_relid, p_key, p_tracked)::jsonb)
+                          AS x(n int, oid oid, mod int, type text, labels jsonb, expr text))
+    SELECT (SELECT array_agg(n ORDER BY n) FROM s) IS NOT DISTINCT FROM (SELECT array_agg(n ORDER BY n) FROM c)
+       AND NOT EXISTS (SELECT 1 FROM s JOIN c USING (n)
+                       WHERE s.mod <> c.mod
+                          OR (s.oid <> c.oid AND s.type <> c.type)
+                          OR NOT coalesce(c.labels @> s.labels, s.labels IS NULL)
+                          OR s.expr IS DISTINCT FROM c.expr)
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._columns_unchanged(text, oid, name[], name[]) FROM PUBLIC;

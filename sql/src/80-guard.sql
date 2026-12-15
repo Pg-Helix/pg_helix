@@ -136,13 +136,44 @@ DECLARE
     s       record;
     v_pk      name[];
     v_gone    name[];
+    v_tenant  text;
     v_part    regclass;
     v_problem text;
 BEGIN
     FOR c IN
         SELECT DISTINCT d.command_tag, d.object_type, d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
-        WHERE d.object_type IN ('table', 'table column', 'schema')
+        WHERE d.object_type IN ('table', 'table column', 'schema', 'trigger', 'type')
     LOOP
+        -- A type's change (an enum label renamed, say) can change the text
+        -- of rows that use it with no row trigger firing (0.3.0): check
+        -- every registration's covered columns.
+        IF c.object_type = 'type' THEN
+            SELECT format('%I.%I', src.schema_name, src.table_name) INTO v_problem
+            FROM helix_ai.source src
+            JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+            JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name AND rel.relkind IN ('r', 'p')
+            WHERE src.columns_signature IS NOT NULL
+              AND NOT helix_ai._columns_unchanged(src.columns_signature, rel.oid, src.key_columns, src.tracked_columns)
+            LIMIT 1;
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: % is registered and uses type %: this change would change its rows'' content with no row trigger firing', v_problem, c.objid::regtype
+                    USING HINT = 'Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.';
+            END IF;
+            CONTINUE;
+        END IF;
+        -- helix's triggers keep their names (0.3.0): the guards find them by
+        -- name, and one renamed could later be dropped unnoticed.
+        IF c.object_type = 'trigger' THEN
+            SELECT format('%s on %s', t.tgname, t.tgrelid::regclass) INTO v_problem
+            FROM pg_catalog.pg_trigger t
+            WHERE t.oid = c.objid
+              AND ((t.tgfoid = 'helix_ai._capture_change()'::regprocedure AND t.tgname <> 'helix_ai_capture')
+                   OR (t.tgfoid = 'helix_ai._reject_truncate()'::regprocedure AND t.tgname <> 'helix_ai_no_truncate'));
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: trigger % is one of helix''s: it cannot be renamed', v_problem;
+            END IF;
+            CONTINUE;
+        END IF;
         -- A table with helix's own capture trigger that no registration
         -- finds by its current name was renamed or moved: capture would
         -- stop. (For ALTER SCHEMA, every such table in the schema.)
@@ -155,18 +186,21 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM helix_ai.source src WHERE src.schema_name = n.nspname AND src.table_name = rel.relname)
         LIMIT 1;
         IF v_part IS NOT NULL THEN
-            RAISE EXCEPTION 'helix: % is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported in 0.2.0', v_part;
+            RAISE EXCEPTION 'helix: % is registered under another name: renaming or moving a registered table, or renaming its schema, is not supported', v_part;
         END IF;
         CONTINUE WHEN c.object_type = 'schema';
 
         -- Registrations of this table, or of a table it is a partition of,
         -- whose table still has helix's own capture trigger.
         FOR s IN
-            SELECT src.id, src.schema_name, src.table_name, src.key_columns, src.tracked_columns, rel.oid AS relid, rel.relkind
+            SELECT src.id, src.tenant, src.schema_name, src.table_name, src.key_columns, src.tracked_columns, src.columns_signature,
+                   rel.oid AS relid, rel.relkind
             FROM helix_ai.source src
             JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
             JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
-            WHERE (rel.oid = c.objid OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(c.objid)))
+            WHERE (rel.oid = c.objid
+                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(c.objid))
+                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.objid)))
               AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
                           WHERE t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0)
             ORDER BY src.id
@@ -179,16 +213,42 @@ BEGIN
             WHERE con.conrelid = s.relid AND con.contype = 'p';
             IF v_pk IS DISTINCT FROM s.key_columns THEN
                 RAISE EXCEPTION 'helix: %.% is registered: its primary key must stay (%)', s.schema_name, s.table_name, s.key_columns
-                    USING HINT = 'Changing a registered table''s key, or renaming a key column, is not supported in 0.2.0.';
+                    USING HINT = 'Changing a registered table''s key, or renaming a key column, is not supported.';
             END IF;
             SELECT array_agg(col) INTO v_gone FROM unnest(s.tracked_columns) AS col
             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
                               WHERE a.attrelid = s.relid AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped);
             IF v_gone IS NOT NULL THEN
                 RAISE EXCEPTION 'helix: %.% is registered: tracked column(s) % must stay', s.schema_name, s.table_name, v_gone
-                    USING HINT = 'Renaming or dropping a tracked column is not supported in 0.2.0.';
+                    USING HINT = 'Renaming or dropping a tracked column is not supported.';
             END IF;
             PERFORM helix_ai._key_types(s.relid, s.key_columns);
+            -- What the digest covers must not change under existing rows
+            -- (0.3.0): a column added to or dropped from a whole-row
+            -- registration, or a covered column's type or generation
+            -- expression changed, would leave every value computed from
+            -- other content, with no row trigger firing.
+            IF s.columns_signature IS NULL THEN
+                -- No record yet (restored from an older dump, say): take the
+                -- columns as they are now.
+                v_tenant := current_setting('helix.tenant', true);
+                PERFORM set_config('helix.tenant', s.tenant, true);
+                UPDATE helix_ai.source SET columns_signature = helix_ai._columns_signature(s.relid, s.key_columns, s.tracked_columns)
+                WHERE id = s.id;
+                PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+            ELSIF NOT helix_ai._columns_unchanged(s.columns_signature, s.relid, s.key_columns, s.tracked_columns) THEN
+                RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
+                    s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
+                    USING HINT = CASE WHEN s.tracked_columns IS NULL
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.'
+                                      ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
+            END IF;
+            -- Permanent tables only (0.3.0): see register_source.
+            IF EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
+                       WHERE pc.oid IN (SELECT s.relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(s.relid))
+                         AND pc.relpersistence <> 'p') THEN
+                RAISE EXCEPTION 'helix: %.% is registered: it and its partitions must stay permanent tables (not unlogged)', s.schema_name, s.table_name;
+            END IF;
             -- ALTER TABLE ... DISABLE TRIGGER (or a replica-only or changed
             -- helix trigger) would let changes through uncaptured.
             SELECT format('%s on %s %s', t.tgname, t.tgrelid::regclass, helix_ai._trigger_problem(t)) INTO v_problem
@@ -212,6 +272,39 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai._guard_ddl() FROM PUBLIC;
+
+-- _guard_rewrite (0.3.0): an ALTER that rewrites a registered table (a
+-- generated column's new expression, a column added with a volatile
+-- default, a type change, ...) can change rows with no row trigger firing,
+-- so it is refused. Fired once per table rewritten.
+CREATE OR REPLACE FUNCTION helix_ai._guard_rewrite()
+RETURNS event_trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+DECLARE
+    v_table regclass := pg_catalog.pg_event_trigger_table_rewrite_oid();
+    v_registered regclass;
+BEGIN
+    SELECT rel.oid::regclass INTO v_registered
+    FROM helix_ai.source src
+    JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+    JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
+    WHERE (rel.oid = v_table OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(v_table)))
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+                  WHERE t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0)
+    LIMIT 1;
+    -- SET LOGGED keeps every row's content (reason 1 alone: persistence;
+    -- SET UNLOGGED is refused after the command, in _guard_ddl).
+    IF v_registered IS NOT NULL AND pg_catalog.pg_event_trigger_table_rewrite_reason() <> 1 THEN
+        RAISE EXCEPTION 'helix: % is registered: a change that rewrites the table (%) is not supported', v_registered, v_table
+            USING HINT = 'Rewriting a table can change its rows with no row trigger firing (a generated column''s expression, a column added with a volatile default, a type change).';
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._guard_rewrite() FROM PUBLIC;
 
 -- Dropping a registered table removes its registrations (with their values
 -- and jobs). Dropping a partition of one marks its rows' values deleted.
