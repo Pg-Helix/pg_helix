@@ -27,12 +27,14 @@ for ex in quickstart late-writer; do
         || { echo "example $ex: psql failed (error above)"; exit 1; }
     diff -u examples/$ex.out /tmp/$ex.actual
 done
+# The reference worker's stand-in model gives any number of dims.
+python3 -I /build/examples/worker.py --self-test
 # The reference worker processes the demo rows: all five end up ready.
 su postgres -c "cd /build && createdb -h /tmp helix_worker_demo && psql -h /tmp -X -q -v ON_ERROR_STOP=1 -d helix_worker_demo -f examples/setup.sql > /dev/null && psql -h /tmp -X -q -v ON_ERROR_STOP=1 -d helix_worker_demo -f examples/worker-demo.sql > /dev/null"
 su postgres -c "cd /build && python3 examples/worker.py --dsn 'host=/tmp dbname=helix_worker_demo' --model embed-demo:rev1 --dims 3 --role helix_worker --once" > /tmp/worker.log
 ready=$(su postgres -c "psql -h /tmp -X -At -d helix_worker_demo -c \"SET helix.tenant = 'demo'; SELECT count(*) FILTER (WHERE ai_status = 'ready' AND jsonb_array_length(ai_value) = 3) FROM public.notes_ai\"" | tail -1)
 [ "$ready" = "5" ] || { cat /tmp/worker.log; echo "worker check FAILED: $ready of 5 notes ready"; exit 1; }
-echo "worker ok: 5 of 5 notes ready ($(grep -c ': ok$' /tmp/worker.log) published)"
+echo "worker ok: 5 of 5 notes ready ($(grep -c 'publish_result: ok$' /tmp/worker.log) published)"
 # An application role with only what examples/setup.sql gives helix_app
 # (plus SELECT on its own table) can refresh and read <table>_ai.
 app=$(su postgres -c "psql -h /tmp -X -q -At -v ON_ERROR_STOP=1 -d helix_worker_demo -c \"CREATE ROLE demo_app NOLOGIN; GRANT helix_app TO demo_app; GRANT SELECT ON public.notes TO demo_app\" -c \"SET ROLE demo_app\" -c \"SET helix.tenant = 'demo'\" -c \"SELECT helix_ai.request_refresh(s.id, '{\\\"id\\\": 1}') IS NOT NULL FROM helix_ai.source s WHERE s.table_name = 'notes'\" -c \"SELECT count(*) FROM public.notes_ai WHERE ai_status IS NOT NULL\"" | tr '\n' ' ')

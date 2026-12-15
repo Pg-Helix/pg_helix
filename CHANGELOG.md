@@ -34,6 +34,8 @@
 - A model is named `model_id:model_revision` (jobs, worker grants, `claim_job`), so `model_id` `a:b` with revision `c` and `a` with revision `b:c` were the same model `a:b:c`. `register_source` refuses a `:` in `model_id`. (`k3_model_revision_identity`)
 - Two tenants registering the same table at the same moment: the second got an internal error (a duplicate key in `pg_type`) instead of the one-tenant refusal. Registrations of one table now wait for each other before that check. (concurrency "two tenants register one table at once")
 
+- `examples/worker.py`: its stand-in model gave at most 32 numbers (SHA-256 has 32 bytes), so `--dims 768` produced 32. It now uses SHAKE-256 for any number; `--self-test` checks 1, 3, 768 and 1536 dimensions with no database, and CI runs it. Each line it prints names the step and its outcome, including whether `fail_job` gave the lease back. (Its `--once` stopping early after a dead-letter is fixed in `claim_job`, above.)
+
 ### Upgrade notes (from 0.2.0)
 
 - The upgrade queues values 0.2.0 left `pending` or `stale` with no job, and `ready` values that do not fit `dims`, with a `WARNING` (it reads all of helix's values). Then check with `SELECT * FROM helix_ai.check_consistency()` (it reads every registered row).
