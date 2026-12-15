@@ -107,3 +107,25 @@ retry=$($PSQL -d helix_up_retry -XAt -c "SELECT deadline IS NULL AND available_a
 dropdb helix_up_retry
 [ "$retry" = "t stale_lease t " ] || { echo "upgrade retry check FAILED: '$retry'"; exit 1; }
 echo "upgrade retry ok: a 0.2.0 job waiting to be retried holds no lease after 0.2.0 -> $to"
+
+# 0.2.0 values 0.3.0 would not have left so (0.3.0): a ready value that does
+# not fit dims, and a pending one with no open job (made by hand here),
+# both get a job.
+dropdb --if-exists helix_up_repair
+createdb helix_up_repair
+$PSQL -d helix_up_repair -c "CREATE EXTENSION helix VERSION '0.2.0'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'm', 'r1', 'p1', 2)" -c "INSERT INTO public.r VALUES (1), (2)" \
+    -c "UPDATE helix_ai.derived_value SET status = 'ready', value = '\"x\"' WHERE source_key = '{\"id\": \"1\"}'" \
+    -c "UPDATE helix_ai.job SET completed_at = now(), closed_reason = 'superseded'" > /dev/null
+$PSQL -d helix_up_repair -c "ALTER EXTENSION helix UPDATE TO '$to'" 2> "$out/repair.txt" > /dev/null
+repair=$($PSQL -d helix_up_repair -XAt -c "SET helix.tenant = 't'" \
+    -c "SELECT string_agg(format('%s:%s:%s', dv.source_key ->> 'id', dv.status,
+            (SELECT count(*) FROM helix_ai.job j WHERE j.source_key = dv.source_key AND j.completed_at IS NULL)), ' ' ORDER BY dv.source_key ->> 'id')
+        FROM helix_ai.derived_value dv" | tail -1)
+dropdb helix_up_repair
+[ "$repair" = "1:stale:1 2:pending:1" ] || { cat "$out/repair.txt"; echo "upgrade repair check FAILED: '$repair'"; exit 1; }
+grep -q '2 value(s) that were waiting' "$out/repair.txt" || { cat "$out/repair.txt"; echo "upgrade repair check FAILED: no warning"; exit 1; }
+echo "upgrade repair ok: 0.2.0 values waiting with no job, or not fitting dims, are queued again by 0.2.0 -> $to"

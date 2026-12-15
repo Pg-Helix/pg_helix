@@ -110,6 +110,18 @@ INSERT INTO public.up_vec VALUES (1);
 SELECT j.* FROM helix_ai.claim_job('up-vec-model:rev1', 300) AS j \gset
 SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"x"') AS publish_not_a_vector;
 
+-- A value stored for older content than its row has: the row changed with
+-- no trigger firing (as a refresh racing a write could leave it in 0.1.0).
+-- The upgrade cannot show this value is current, so it becomes stale.
+CREATE TABLE public.up_race (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'up_race', 'up-race-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered_race;
+INSERT INTO public.up_race VALUES (1, 'old');
+SELECT j.* FROM helix_ai.claim_job('up-race-model:rev1', 300) AS j \gset
+SELECT helix_ai.publish_result(:'job_id', :lease_epoch, :'source_digest', :'target_model', :'pipeline_version', '"for old"') AS publish_race;
+SET session_replication_role = replica;
+UPDATE public.up_race SET body = 'new' WHERE id = 1;
+RESET session_replication_role;
+
 -- State before the upgrade.
 SELECT s.table_name, dv.source_key, dv.status, dv.value
 FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id

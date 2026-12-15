@@ -68,6 +68,14 @@ SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k8-lonely%';
 INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k8-lonely', 'helix_app');
 SET helix.tenant = 'k4-tenant';
 
+-- Rows that admit every role (an upgrade from 0.1.0 adds them) are
+-- reported, so they get replaced with real roles (0.3.0).
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k8-open', NULL);
+INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES (NULL, 'k8-open', NULL), (NULL, NULL, 'k8-model:rev1');
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k8-open%' OR problem LIKE '%k8-model%' ORDER BY 1;
+DELETE FROM helix_ai.tenant_member WHERE tenant = 'k8-open';
+DELETE FROM helix_ai.worker_grant WHERE member IS NULL AND (tenant = 'k8-open' OR target_model = 'k8-model:rev1');
+
 -- An internal function made executable by PUBLIC, and an owner that
 -- row-level security does not apply to.
 GRANT EXECUTE ON FUNCTION helix_ai._tombstone_key(bigint, text, jsonb) TO PUBLIC;
