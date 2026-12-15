@@ -250,7 +250,7 @@ BEGIN
                 RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
                     s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
                     USING HINT = CASE WHEN s.tracked_columns IS NULL
-                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.'
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
                                       ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
             END IF;
             -- Permanent tables only (0.3.0): see register_source.

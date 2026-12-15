@@ -106,6 +106,16 @@ A superuser has every role's privileges, but its tenant still needs a row. Membe
 
 Each table is registered by one tenant. If a second tenant tries to register it, it gets an error.
 
+### The tenant is the security boundary
+
+helix decides who may see a tenant's values by tenant, not by your application's own rules. Before you give a role membership, know what it gets:
+
+- **Values.** A member of a tenant who can `SELECT` from `helix_ai.derived_value` or `helix_ai.status` sees every value of that tenant, for every row of every table it registered. Your application table's row-level security does not apply to those two tables; helix's tenant policies do.
+- **`<table>_ai`.** The view runs with the reader's privileges (`security_invoker`), so your table's row-level security decides which rows, and so which values, a reader sees through it. But reading it needs `SELECT` on `helix_ai.derived_value`, so the same role can also query that table directly.
+- **Refreshing.** `request_refresh` and `backfill` check that the caller may `SELECT` from the table, then read rows as `helix_owner`. A member can therefore queue a row that your row-level security hides from it. It learns no row content, only whether the key exists.
+
+So treat every member of a tenant as trusted with all of that tenant's derived values. If different people within one tenant must see different rows' values, keep them away from `helix_ai.derived_value` and `helix_ai.status` and from `<table>_ai`, and serve values through your own views or functions. Finer, row-level authorization inside a tenant is not part of helix yet.
+
 ## Worker grants
 
 `claim_job` returns only the jobs that `helix_ai.worker_grant (member, tenant, target_model)` grants to the calling role. A row matches when each of its columns is NULL or equal. The role is checked the same way as for tenant membership.
@@ -121,6 +131,8 @@ For a job the caller is not granted:
 
 As with `tenant_member`, delete a role's rows before `DROP ROLE`.
 
+A worker grant says which jobs a role may take. A lease says which worker holds one job now: it belongs to the role that called `claim_job`, at the epoch it returned, until its deadline. Workers that connect as the same role can use each other's leases, if they learn the job id and epoch. Give workers that must not do so separate roles.
+
 `get_job_input` and `publish_result` set `helix.tenant` to the job's tenant for the rest of the current transaction. Make each worker call its own transaction. Autocommit does this.
 
 ## Partitioned tables
@@ -132,7 +144,7 @@ Register the partitioned table, not its partitions: registering a partition fail
 - Rows already in a table when you attach it are not queued. Attaching prints a `WARNING`: then call `backfill`.
 - Detaching or dropping a partition removes its rows without firing a row trigger. helix then marks their values `deleted` and closes their jobs. A detached table may be truncated again. If you attach it again, `backfill` brings those values back.
 - To tell which rows left, helix must read every row of the table. With row-level security on for the partitioned table, it cannot (it cannot tell whether a policy shows it every row), so detaching or dropping a partition is refused while any value is live. Do it with row-level security off, in one transaction: `BEGIN; ALTER TABLE ... DISABLE ROW LEVEL SECURITY;` the `DETACH` or `DROP`, then `ALTER TABLE ... ENABLE ROW LEVEL SECURITY; COMMIT;`. `DETACH ... CONCURRENTLY` cannot run in a transaction: if it is refused after its first step, the partition stays pending; finish it with `ALTER TABLE ... DETACH PARTITION ... FINALIZE` in such a transaction.
-- Foreign tables cannot be partitions of a registered table: a `TRUNCATE` of one could not be refused.
+- A foreign table cannot be a partition of a table with a primary key (PostgreSQL refuses it), so of no registered table.
 
 A partition registered on its own in 0.1.0 keeps working, and its parent cannot also be registered.
 
@@ -153,11 +165,23 @@ While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TA
 | Rename the table, move it to another schema, rename its schema | refused |
 | Disable, drop or rename helix's triggers | refused |
 | Make the table, or a partition, unlogged | refused |
-| Add a column (constant or no default) or drop one that no registration of the table covers, rename a column that is not a key or tracked one, change a default, add an index or constraint, rename a type, add an enum label | allowed |
+| Add a column (constant or no default) when every registration of the table has `p_columns`, rename a column that is not a key or tracked one, change a default, add an index or constraint, rename a type, add an enum label | allowed |
+| Drop a column | refused by PostgreSQL: `<table>_ai` uses every column |
 | Create, attach, detach or drop a partition | allowed (see [Partitioned tables](#partitioned-tables)) |
 | Drop the table | allowed: its registrations, values and jobs are removed |
 
-A column used by `<table>_ai` cannot be dropped or change its type without dropping the view, which helix does not support. A registration's covered columns cannot be changed in place: the extension owner can remove a registration (`DELETE FROM helix_ai.source WHERE id = ...`, which removes its values and jobs), then register the table again with `p_columns`. (`unregister_source` is planned.)
+A registration's covered columns cannot be changed in place. To change them (for example, to register a whole-row table with `p_columns` so that columns can be added), the extension owner or a superuser replaces the registration in one transaction, so that no write meets the table unregistered:
+
+```sql
+BEGIN;
+DROP VIEW public.notes_ai;
+DELETE FROM helix_ai.source WHERE id = 7;  -- its values and jobs go with it
+SET LOCAL helix.tenant = 'acme';
+SELECT helix_ai.register_source('public', 'notes', 'embed', 'rev1', 'pipeline-v1', 3, p_columns => '{body}');
+COMMIT;
+```
+
+Then queue the table's rows again with `backfill`. (`unregister_source` is planned.)
 
 After a dump and restore, run the post-install ownership script, as the restore steps say: it also stores again what each registration covers.
 

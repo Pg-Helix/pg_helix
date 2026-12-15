@@ -27,8 +27,13 @@ Each guarantee names the tests that check it on PostgreSQL 16, 17 and 18. A bare
 - **Logical replication.** Changes applied with `session_replication_role = replica`, for example by a logical replication subscriber, skip all ordinary triggers, helix's included. They are not captured.
 - **One tenant per table.** A table is registered by one tenant, and `<table>_ai` shows the first registration of it.
 - **Superusers.** Superusers and `BYPASSRLS` roles bypass row-level security. Dump and restore as a superuser, then run the post-install ownership script again.
-- **Row-level security on your tables.** If an application table has row-level security, `helix_owner` needs a policy that sees every row.
-- **`<table>_ai` view.** A key column's type can change once `<table>_ai` is dropped. Don't drop the view.
+- **Row-level security on your tables.** If an application table has row-level security, `helix_owner` needs a policy that sees every row. helix cannot tell whether one does, so `check_consistency`, `requeue_waiting`, and detaching or dropping a partition that has live values need row-level security off on the table (see [Setup](setup.md#partitioned-tables)).
+- **Tenants.** The tenant is the security boundary: a member can read all of its tenant's derived values, whatever your table's row-level security allows ([Setup](setup.md#the-tenant-is-the-security-boundary)).
+- **Leases.** Workers that connect as the same role can use each other's leases.
+- **Schema changes.** Dropping the generation expression of a covered column is refused, though it changes no row: the expression is part of what the schema-change guard compares. Changes to a composite type that a covered column uses (`ALTER TYPE ... ADD ATTRIBUTE`) are not checked. A registration's covered columns cannot be changed in place; the extension owner replaces it ([Setup](setup.md#schema-changes)).
+- **Unlogged and temporary tables** cannot be registered or be partitions of a registered table.
+- **`<table>_ai` view.** Don't drop it except to replace a registration ([Setup](setup.md#schema-changes)): `register_source` does not create it again for an existing registration.
+- **Replica mode.** Event triggers do not fire under `session_replication_role = replica` either, so a superuser in that mode can make schema changes the guard would refuse, or disable helix's triggers. `check_install()` reports a disabled trigger afterwards, not a changed column.
 - **Dropping roles.** helix cannot see role drops. Delete a role's rows from `tenant_member` and `worker_grant` before dropping the role.
 - **Performance.** There are no performance benchmarks beyond the index check and the timings stated in the [CHANGELOG](../CHANGELOG.md).
 - **Not included yet.** pgvector integration, model migration tooling, queue dashboards, and support for managed PostgreSQL services. Installing needs a superuser for `CREATE EXTENSION`.

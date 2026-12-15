@@ -4,7 +4,7 @@ A PostgreSQL extension (`helix`) that keeps AI-derived values, such as embedding
 
 A worker typically reads a row, calls a model, and writes the result back. If the row changes or is deleted while the model runs, the late result overwrites newer data and nothing reports it. `helix` queues a job for every row change and stores a worker's result only if the row is still the version the worker read. Otherwise it refuses the result with a reason (`stale_source`, `tombstoned`, ...). [`examples/late-writer.sql`](examples/late-writer.sql) shows the race without and with `helix`.
 
-The extension is written in SQL and PL/pgSQL, so there is nothing to compile. CI tests it on PostgreSQL 16, 17 and 18. It calls no models: you run the worker. Version 0.2.0 has release status testing.
+The extension is written in SQL and PL/pgSQL, so there is nothing to compile. CI tests it on PostgreSQL 16, 17 and 18. It calls no models: you run the worker. Version 0.3.0 is in development; 0.2.0 is the latest release (status: testing).
 
 ## Quick start
 

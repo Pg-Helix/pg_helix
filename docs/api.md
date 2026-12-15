@@ -53,7 +53,7 @@ A row key has at most one open job.
 
 - **A row changes.** Its open job closes and a new one is queued. If the open job is already for the same content, model and pipeline, it is kept.
 - **`request_refresh`.** If no worker has claimed the open job yet, `request_refresh` returns it. Otherwise it replaces the job with a fresh one.
-- **The worker's job was closed.** If the job closed because its row changed, the worker gets `stale_source` from `get_job_input` and `publish_result`. If the row was deleted, it gets `tombstoned`.
+- **The worker's job was closed.** If the job closed because its row changed, the worker gets `stale_source` from `get_job_input` and `publish_result`. If the row was deleted, `publish_result` returns `tombstoned` (`get_job_input` raises `stale_source`).
 - **`publish_result` refuses a result.** The job is closed and not claimed again. Calling `publish_result` again for it gives the same outcome. If the row still needs a value, it gets a new job for its current content and for the registration's current model and pipeline.
 - **Who holds a lease.** A lease belongs to the role that called `claim_job`, at the epoch it returned, until its deadline. Only that role can read the input, publish or call `fail_job` with it. Workers that connect as the same role can use each other's leases; give workers that must not do so separate roles.
 - **The lease expires.** A worker whose lease has expired can no longer read the input, publish or call `fail_job`. The deadline is compared with the real time when the call runs, after any lock it waited for, not with the start of its transaction.

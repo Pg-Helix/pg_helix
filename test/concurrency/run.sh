@@ -102,4 +102,10 @@ cc_run_scenario \
     setup_register_race.sql session_reg_a.sql session_reg_b_rr.sql check_register_race_rr.sql \
     || fail=1
 
+cc_run_scenario \
+    "fail_job that waits on a lock past its lease: refused" \
+    "helix_cc_lwf_$RUN_ID" \
+    setup_lease_wait.sql session_lw_holder.sql session_lw_fail.sql check_lease_wait_fail.sql \
+    || fail=1
+
 exit $fail

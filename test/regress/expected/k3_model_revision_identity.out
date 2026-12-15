@@ -79,7 +79,7 @@ SELECT ai_status, ai_value FROM public.revcheck_ai WHERE id = 1;
 -- (0.3.0: it changes every row's content).
 ALTER TABLE public.revcheck ADD COLUMN lang text;
 ERROR:  helix: public.revcheck is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To make the change, remove that registration first (as the extension owner or a superuser: DELETE FROM helix_ai.source WHERE id = <its id>), and register the table again with p_columns to track only some columns.
+HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
 CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
 -- A column added after the first registration must not break a later
 -- binding for the same table (here registered with tracked columns, which

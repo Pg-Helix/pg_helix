@@ -2,6 +2,32 @@
 
 ## 0.3.0 (unreleased)
 
+This release answers an outside review of 0.2.0. Its points, and what this release did with each:
+
+| # | Point | What changed | Checked by |
+|---|---|---|---|
+| 1 | Backfill vs a concurrent delete | Each row is locked and read again before it is queued; a deleted row is never revived | concurrency "backfill vs a concurrent delete / update / reinsert / DETACH PARTITION" |
+| 2 | Retry state vs an active lease | `available_at` for retries; `deadline` only for a lease; the epoch `fail_job` ends is no one's | `k13_lease_state` |
+| 3 | `now()` in lease checks | Real time (`clock_timestamp()`), checked after the locks | concurrency "publish_result / fail_job that waits on a lock past its lease" |
+| 4 | Dead-letter vs a locked value | A job is dead-lettered only with the value waiting for it; `requeue_waiting` repairs | `k15_dead_letter`, concurrency "claim_job dead-lettering while another transaction holds the value's lock" |
+| 5 | Upgrade keeps unverified ready values | A ready value stays ready only when its 0.1.0 digest matches the row and it fits `dims`; 0.2.0 -> 0.3.0 requeues misfits and waiting values | `ci/upgrade-check.sh` (data, repair) |
+| 6 | Schema changes that change row content | Covered columns recorded and compared; rewrites refused; supported changes listed in `docs/setup.md` | `k16_ddl_guard_2`, `ci/install-check.sh` |
+| 7 | Trigger rename | `ALTER TRIGGER` guarded; helix's triggers keep their names | `k16_ddl_guard_2` |
+| 8 | Partitions: warnings instead of refusals | Refused: unguardable partitions, detach/drop under RLS with live values | `k17_partition_strict`, `k4_partitioned` |
+| 9 | Unlogged and temporary tables | Refused at registration and after | `k16_ddl_guard_2` |
+| 10 | Tenant vs application RLS | Documented: the tenant is the security boundary | `docs/setup.md` |
+| 11 | Wildcard grants after an upgrade | `check_install` reports them; `docs/setup.md` shows how to replace them | `k8_check_install` |
+| 12 | Lease ownership | A lease belongs to the claiming role | `k13_lease_state` |
+| 13 | Ambiguous model names | `:` refused in `model_id`; the upgrade stops on one | `k3_model_revision_identity`, `ci/upgrade-check.sh` |
+| 14 | Install checks | `check_install` reports owner login, memberships, event triggers, missing privileges | `k8_check_install` |
+| 15 | Backfill scalability | Keyset walk from the last key; flat per-call cost | `k14_backfill`, measured (see Changed) |
+| 16 | Reference worker | Any `dims`; `claim_job` no longer ends `--once` early | `worker.py --self-test`, `k13_lease_state` |
+| 17 | Queue monitoring | Not in this release (planned: a queue status view) | |
+| 18 | Code organization | SQL built from modules in `sql/src/` | `ci/check-version.sh` |
+| 19 | More tests | `check_consistency()`, 9 new concurrency scenarios, a randomized state-machine check | `ci/fuzz.sql`, `test/concurrency/` |
+| 20-23 | pgvector, a real-model example, strict freshness reads, source lifecycle (`unregister_source`) | Not in this release: planned next | |
+| 24 | Document chunking | Not planned yet | |
+
 ### Added
 
 - `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.
@@ -13,7 +39,7 @@
 ### Changed
 
 - When `claim_job` dead-letters a job, a `stale` value waiting for it now becomes `failed` too, keeping its old value (`failed` with a value: a refresh failed; with none: the first try did). 0.2.0 left it `stale` with no job.
-- A row change makes its value `stale` whenever it has a value (also a `stale` or `failed` one), and `pending` only when it has none; 0.2.0 made a `stale` or `failed` value `pending`, which means no value yet.
+- A row change makes its value `stale` whenever it has a value (also a `stale` or `failed` one), and `pending` only when it has none; 0.2.0 made a `stale` or `failed` value `pending`, the status of a value not yet computed.
 - `backfill` walks the table in key order from where the last call stopped (new column `helix_ai.source.backfill_after`), so each call costs about the same however much is already queued (0.2.0 re-walked the queued rows and held all their keys in memory). In one measurement, 10,000-row calls took 1.6 s at 100,000 rows and 1.9 s at 5,000,000 rows, and a full backfill of 1,000,000 rows took 173 s instead of 445 s. A call that meets only rows already queued walks on until it queues one or reaches the end (the first call after a new walk starts on a large table that is mostly queued). Once the walk is done, calls return 0 at once; a new walk starts when a partition that has rows is attached, or with the new parameter `p_restart => true`.
 - A lease belongs to the role that claimed the job: another role, even one granted the same tenant and model, can no longer read the input, publish or fail it. `helix_ai.job` has two new columns: `leased_by` (that role) and `available_at` (when a job handed back with `fail_job` may be claimed again). `deadline` is now only a lease's end.
 - `claim_job` goes on to the next job after dead-lettering one; it returns NULL only when there is nothing to claim (0.2.0 returned NULL, so a worker that stops on NULL stopped early).
@@ -22,7 +48,7 @@
 ### Fixed
 
 - After `fail_job`, the next lease epoch, which no worker had claimed, could publish, read the input and fail the job until the retry time: `fail_job` had moved the deadline to the retry time. Epochs are sequential, so the worker that had just failed could publish at epoch + 1. (`k13_lease_state`)
-- A lease was checked against `now()`, the start of the caller's transaction, so a `publish_result` that started inside its lease and got its locks after the lease ran out was accepted. Leases are now checked against the real time after the locks. (concurrency "publish_result that waits on a lock past its lease")
+- A lease was checked against `now()`, the start of the caller's transaction, so a `publish_result` that started inside its lease and got its locks after the lease ran out was accepted. Leases are now checked against the real time after the locks, by `publish_result`, `get_job_input` and `fail_job`. (concurrency "publish_result that waits on a lock past its lease", "fail_job that waits on a lock past its lease")
 - `backfill` could set the value of a row deleted while it ran back to `pending`, with a job for a row that no longer existed. It read the row in its scan's snapshot and then revived the deleted value. Each row is now queued after taking its value lock and reading it again, as `request_refresh` does. (concurrency "backfill vs a concurrent delete of the row it read")
 - `claim_job` dead-lettered a job even when another transaction held its value's lock (it skipped the value so the two could not deadlock), and the value stayed `pending` with no job, never to be computed. It now leaves such a job for a later claim. (concurrency "claim_job dead-lettering while another transaction holds the value's lock", `k15_dead_letter`)
 - Upgrading from 0.1.0 kept every `ready` value `ready`, with its digest recomputed from the row as it is now, though 0.1.0 could have stored it for older content (a refresh racing a write) or stored a value that does not fit `dims`. With this release's copy of the 0.1.0 -> 0.2.0 upgrade script, a `ready` value stays ready only if its stored 0.1.0 digest matches the row as it is now and it fits `dims`; any other becomes `stale` and gets a job. Only that script's data step changed. A row whose text depends on session settings (a `timestamptz`, `interval` or `money` column, say) cannot be checked against a digest 0.1.0 made in the writer's settings, so its value is computed again too. Installs already upgraded to 0.2.0 cannot be checked this way any more (0.2.0 replaced the digests): if you suspect such values, call `request_refresh` for their rows. (`ci/upgrade-data-before.sql`: `up_race`, `up_vec`)
@@ -40,7 +66,7 @@
 ### Upgrade notes (from 0.2.0)
 
 - The upgrade queues values 0.2.0 left `pending` or `stale` with no job, and `ready` values that do not fit `dims`, with a `WARNING` (it reads all of helix's values). Then check with `SELECT * FROM helix_ai.check_consistency()` (it reads every registered row).
-- After upgrading, adding a column to a table registered for the whole row is refused (see Fixed). To allow that, the extension owner removes the registration (`DELETE FROM helix_ai.source WHERE id = ...`) and registers the table again with `p_columns`. The upgrade warns about registered unlogged tables.
+- After upgrading, adding a column to a table registered for the whole row is refused (see Fixed). To allow that, the extension owner replaces the registration with one that has `p_columns` (`docs/setup.md`, Schema changes, shows how). The upgrade warns about registered unlogged tables.
 - After a dump and restore, run the post-install ownership script, as before: it now also stores again what each registration covers.
 - Partitions are stricter (see Fixed): creating or attaching one that `helix_owner` has no `TRIGGER` privilege on now fails, and so does detaching or dropping one while row-level security is on for the partitioned table and any value is live (see `docs/setup.md`, Partitioned tables). The upgrade warns about partitions 0.2.0 left without a TRUNCATE guard.
 - The upgrade stops if a registration's `model_id` contains `:`, with a hint to register again under another one first.

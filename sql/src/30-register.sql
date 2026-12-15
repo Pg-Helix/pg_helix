@@ -328,6 +328,13 @@ BEGIN
         BEGIN
             PERFORM helix_ai._create_enriched_view(v_id);
         EXCEPTION WHEN duplicate_table OR unique_violation THEN
+            -- In READ COMMITTED the advisory lock above has already let a
+            -- concurrent registration commit, and the check saw it: the view
+            -- is one a removed registration left behind.
+            IF current_setting('transaction_isolation') = 'read committed' THEN
+                RAISE EXCEPTION '%', format('helix: %I.%I already exists, left by a registration that was removed', p_schema, p_table || '_ai')
+                    USING HINT = 'Drop that view, then register again (in one transaction with the removal, so no write meets the table unregistered).';
+            END IF;
             RAISE EXCEPTION USING ERRCODE = 'serialization_failure',
                 MESSAGE = format('helix: %I.%I was registered at the same time by another transaction; retry', p_schema, p_table);
         END;

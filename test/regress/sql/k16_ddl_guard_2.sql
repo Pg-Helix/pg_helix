@@ -25,6 +25,23 @@ ALTER TABLE public.k16_typed ALTER COLUMN mood SET DEFAULT 'calm';
 ALTER TYPE public.k16_feeling ADD VALUE 'tired';
 ALTER TYPE public.k16_feeling RENAME VALUE 'calm' TO 'relaxed';
 
+-- To add a column, replace the whole-row registration with one that has
+-- p_columns, in one transaction. Removing it alone leaves <table>_ai,
+-- which a new registration reports clearly.
+SELECT id AS k16_whole_id FROM helix_ai.source WHERE table_name = 'k16_whole' \gset
+BEGIN;
+DELETE FROM helix_ai.source WHERE id = :k16_whole_id;
+SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body}');
+ROLLBACK;
+BEGIN;
+DROP VIEW public.k16_whole_ai;
+DELETE FROM helix_ai.source WHERE id = :k16_whole_id;
+SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS replaced;
+COMMIT;
+ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
+INSERT INTO public.k16_whole (id, body) VALUES (1, 'captured');
+SELECT dv.status FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id WHERE s.table_name = 'k16_whole';
+
 -- With tracked columns, only the key and those columns count.
 CREATE TABLE public.k16_tracked (id int PRIMARY KEY, body text, words int GENERATED ALWAYS AS (length(body)) STORED, note text);
 SELECT helix_ai.register_source('public', 'k16_tracked', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body, words}') IS NOT NULL AS registered;
