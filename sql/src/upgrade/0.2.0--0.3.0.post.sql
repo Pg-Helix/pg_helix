@@ -41,6 +41,23 @@ BEGIN
     END LOOP;
 END $$;
 
+-- 0.2.0 attached a partition helix_owner had no TRIGGER privilege on with
+-- only a WARNING, leaving it without its TRUNCATE guard; 0.3.0 refuses that.
+DO $$
+DECLARE
+    v_part regclass;
+BEGIN
+    FOR v_part IN
+        SELECT p.part FROM helix_ai.partition p
+        WHERE to_regclass(p.part::text) IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = p.part AND g.tgname = 'helix_ai_no_truncate')
+        ORDER BY 1
+    LOOP
+        RAISE WARNING 'helix upgrade: partition % has no TRUNCATE guard: a TRUNCATE of it is not refused', v_part
+            USING HINT = 'Grant helix_owner TRIGGER on it, then call register_source for its partitioned table again (as a member of its tenant).';
+    END LOOP;
+END $$;
+
 -- Registrations made before 0.3.0: their columns as they are now.
 UPDATE helix_ai.source s
 SET columns_signature = helix_ai._columns_signature(c.oid, s.key_columns, s.tracked_columns)

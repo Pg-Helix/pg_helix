@@ -47,7 +47,7 @@ python3 examples/worker.py --dsn "dbname=helix_quickstart" --model embed-demo:re
   - `USAGE, CREATE` on each schema whose tables you register, for the `<table>_ai` views;
   - `SELECT, TRIGGER` on those tables.
 
-  `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`; after adding such a policy, start a new backfill walk with `p_restart => true`.
+  `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`; after adding such a policy, start a new backfill walk with `p_restart => true`. (`check_consistency`, `requeue_waiting`, and detaching or dropping a partition need row-level security off on the table, since helix cannot tell whether a policy shows it every row.)
 - **`helix_worker`** is the role your worker connects as. It needs:
   - `USAGE` on schema `helix_ai`;
   - `EXECUTE` on `claim_job`, `get_job_input`, `publish_result` and `fail_job`;
@@ -125,9 +125,11 @@ As with `tenant_member`, delete a role's rows before `DROP ROLE`.
 Register the partitioned table, not its partitions: registering a partition fails.
 
 - Writes to any partition are captured.
-- `TRUNCATE` is refused on the table and on every partition, including partitions created or attached later.
+- `TRUNCATE` is refused on the table and on every partition, including partitions created or attached later. Registering, or creating or attaching a partition, fails if the `TRUNCATE` guard cannot be added to a partition: the caller of `register_source`, and `helix_owner`, need `TRIGGER` on every partition.
 - Rows already in a table when you attach it are not queued. Attaching prints a `WARNING`: then call `backfill`.
 - Detaching or dropping a partition removes its rows without firing a row trigger. helix then marks their values `deleted` and closes their jobs. A detached table may be truncated again. If you attach it again, `backfill` brings those values back.
+- To tell which rows left, helix must read every row of the table. With row-level security on for the partitioned table, it cannot (it cannot tell whether a policy shows it every row), so detaching or dropping a partition is refused while any value is live. Do it with row-level security off, in one transaction: `BEGIN; ALTER TABLE ... DISABLE ROW LEVEL SECURITY;` the `DETACH` or `DROP`, then `ALTER TABLE ... ENABLE ROW LEVEL SECURITY; COMMIT;`. `DETACH ... CONCURRENTLY` cannot run in a transaction: if it is refused after its first step, the partition stays pending; finish it with `ALTER TABLE ... DETACH PARTITION ... FINALIZE` in such a transaction.
+- Foreign tables cannot be partitions of a registered table: a `TRUNCATE` of one could not be refused.
 
 A partition registered on its own in 0.1.0 keeps working, and its parent cannot also be registered.
 
