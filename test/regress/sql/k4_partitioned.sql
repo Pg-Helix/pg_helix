@@ -54,14 +54,20 @@ TRUNCATE public.k4_pt_2;
 -- A partition created later is guarded once register_source runs again.
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 TRUNCATE public.k4_pt_3;
--- A partition helix_owner cannot add a trigger to is reported, not fatal.
--- (Attached, so the schema-change guard meets the same refusal.)
+-- A partition helix_owner cannot add a trigger to is refused, since it
+-- could be truncated with no row trigger firing (0.3.0; 0.2.0 attached it
+-- with a WARNING and no guard).
 CREATE TABLE public.k4_pt_4 (id int PRIMARY KEY, body text);
 REVOKE TRIGGER ON public.k4_pt_4 FROM helix_owner;
 ALTER TABLE public.k4_pt ATTACH PARTITION public.k4_pt_4 FOR VALUES FROM (300) TO (400);
+-- Attached behind the guard's back (as 0.2.0 allowed): register_source
+-- refuses it too.
+ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
+ALTER TABLE public.k4_pt ATTACH PARTITION public.k4_pt_4 FOR VALUES FROM (300) TO (400);
+ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
--- A caller with TRIGGER on the table but not on a partition does not get
--- the partition guarded.
+-- A caller with TRIGGER on the table but not on a partition cannot
+-- register it (0.3.0; 0.2.0 registered it and left the partition unguarded).
 CREATE ROLE k4_part_app;
 GRANT helix_app TO k4_part_app;
 GRANT USAGE ON SCHEMA helix_ai TO k4_part_app;

@@ -671,8 +671,8 @@ BEGIN
     -- row trigger firing, while helix's values and jobs stay.
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
                WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
-                 AND c.relpersistence <> 'p') THEN
-        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition): only permanent tables can be registered', p_schema, p_table;
+                 AND (c.relpersistence <> 'p' OR c.relkind = 'f')) THEN
+        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition, or a foreign one): only permanent tables can be registered', p_schema, p_table;
     END IF;
 
     -- Register a partitioned table, not its partitions: the capture trigger
@@ -1147,16 +1147,17 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = t.relid AND g.tgname = 'helix_ai_no_truncate')
     LOOP
         -- Only on partitions the caller could add a trigger to themselves.
+        -- A partition left without the guard could be truncated with no row
+        -- trigger firing: refuse to register (0.3.0; 0.2.0 only warned).
         IF NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_part, 'TRIGGER') THEN
-            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: % has no TRIGGER privilege on it', v_part, helix_ai._caller();
-            CONTINUE;
+            RAISE EXCEPTION 'helix: % has no TRIGGER privilege on partition %, so TRUNCATE on it could not be refused', helix_ai._caller(), v_part;
         END IF;
         BEGIN
             EXECUTE format('CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %s
                  FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()', v_part);
         EXCEPTION WHEN insufficient_privilege THEN
-            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: %', v_part, SQLERRM
-                USING HINT = 'Grant helix_owner TRIGGER on the partition and USAGE on its schema, then call register_source again.';
+            RAISE EXCEPTION 'helix: TRUNCATE on partition % could not be refused: %', v_part, SQLERRM
+                USING HINT = 'Grant helix_owner TRIGGER on the partition and USAGE on its schema, then try again.';
         END;
     END LOOP;
 END;
@@ -2282,7 +2283,10 @@ BEGIN
                 EXECUTE format('CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %s
                      FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()', v_part);
             EXCEPTION WHEN insufficient_privilege THEN
-                RAISE WARNING 'helix: TRUNCATE on partition % is not refused: %', v_part, SQLERRM;
+                -- Refused, not warned about (0.3.0): the partition could be
+                -- truncated with no row trigger firing.
+                RAISE EXCEPTION 'helix: TRUNCATE on partition % of registered table % could not be refused: %', v_part, p_root, SQLERRM
+                    USING HINT = 'Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.';
             END;
         END IF;
         BEGIN
@@ -2328,11 +2332,18 @@ BEGIN
     IF v_relid IS NULL THEN
         RETURN 0;
     END IF;
-    -- Rows hidden from helix_owner would look gone: then mark nothing.
+    -- Rows hidden from helix_owner would look gone, so the rows that left
+    -- cannot be told: refuse the change (0.3.0; 0.2.0 warned and left their
+    -- values in place).
     IF NOT helix_ai._reads_all_rows(v_relid) THEN
-        RAISE WARNING 'helix: values of % whose rows may have left it were not checked: helix_owner cannot read all of its rows', v_relid
-            USING HINT = 'Mark them deleted by hand, or grant helix_owner SELECT (and a row-level security policy that sees every row).';
-        RETURN 0;
+        -- Nothing to tell if no value is live.
+        PERFORM set_config('helix.tenant', v_source.tenant, true);
+        IF NOT EXISTS (SELECT 1 FROM helix_ai.derived_value dv WHERE dv.source_id = p_source_id AND dv.status <> 'deleted') THEN
+            PERFORM set_config('helix.tenant', coalesce(v_tenant, ''), true);
+            RETURN 0;
+        END IF;
+        RAISE EXCEPTION 'helix: rows left % (a partition was detached or dropped), but % cannot read all of its rows to tell which', v_relid, current_user
+            USING HINT = 'helix cannot tell whether a row-level security policy shows it every row. Make the change with row-level security off, in one transaction: BEGIN; ALTER TABLE ... DISABLE ROW LEVEL SECURITY; (the DETACH or DROP); ALTER TABLE ... ENABLE ROW LEVEL SECURITY; COMMIT. helix_owner also needs SELECT on the table.';
     END IF;
     -- derived_value's row-level security: act as the registration's tenant.
     PERFORM set_config('helix.tenant', v_source.tenant, true);
@@ -2482,8 +2493,8 @@ BEGIN
             -- Permanent tables only (0.3.0): see register_source.
             IF EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
                        WHERE pc.oid IN (SELECT s.relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(s.relid))
-                         AND pc.relpersistence <> 'p') THEN
-                RAISE EXCEPTION 'helix: %.% is registered: it and its partitions must stay permanent tables (not unlogged)', s.schema_name, s.table_name;
+                         AND (pc.relpersistence <> 'p' OR pc.relkind = 'f')) THEN
+                RAISE EXCEPTION 'helix: %.% is registered: it and its partitions must stay permanent tables (not unlogged or foreign)', s.schema_name, s.table_name;
             END IF;
             -- ALTER TABLE ... DISABLE TRIGGER (or a replica-only or changed
             -- helix trigger) would let changes through uncaptured.

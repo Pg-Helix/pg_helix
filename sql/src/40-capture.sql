@@ -363,16 +363,17 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = t.relid AND g.tgname = 'helix_ai_no_truncate')
     LOOP
         -- Only on partitions the caller could add a trigger to themselves.
+        -- A partition left without the guard could be truncated with no row
+        -- trigger firing: refuse to register (0.3.0; 0.2.0 only warned).
         IF NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_part, 'TRIGGER') THEN
-            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: % has no TRIGGER privilege on it', v_part, helix_ai._caller();
-            CONTINUE;
+            RAISE EXCEPTION 'helix: % has no TRIGGER privilege on partition %, so TRUNCATE on it could not be refused', helix_ai._caller(), v_part;
         END IF;
         BEGIN
             EXECUTE format('CREATE TRIGGER helix_ai_no_truncate BEFORE TRUNCATE ON %s
                  FOR EACH STATEMENT EXECUTE FUNCTION helix_ai._reject_truncate()', v_part);
         EXCEPTION WHEN insufficient_privilege THEN
-            RAISE WARNING 'helix: TRUNCATE on partition % is not refused: %', v_part, SQLERRM
-                USING HINT = 'Grant helix_owner TRIGGER on the partition and USAGE on its schema, then call register_source again.';
+            RAISE EXCEPTION 'helix: TRUNCATE on partition % could not be refused: %', v_part, SQLERRM
+                USING HINT = 'Grant helix_owner TRIGGER on the partition and USAGE on its schema, then try again.';
         END;
     END LOOP;
 END;

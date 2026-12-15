@@ -218,8 +218,8 @@ BEGIN
     -- row trigger firing, while helix's values and jobs stay.
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
                WHERE c.oid IN (SELECT v_relid UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_relid))
-                 AND c.relpersistence <> 'p') THEN
-        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition): only permanent tables can be registered', p_schema, p_table;
+                 AND (c.relpersistence <> 'p' OR c.relkind = 'f')) THEN
+        RAISE EXCEPTION 'helix: %.% is unlogged or temporary (or has such a partition, or a foreign one): only permanent tables can be registered', p_schema, p_table;
     END IF;
 
     -- Register a partitioned table, not its partitions: the capture trigger

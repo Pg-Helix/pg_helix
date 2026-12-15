@@ -1,0 +1,94 @@
+-- Partitioned tables: unsafe set-ups are refused, not warned about (0.3.0).
+-- In 0.2.0 each went through with a WARNING: a partition left without its
+-- TRUNCATE guard, or rows that left a table with row-level security kept
+-- their values.
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k17', NULL);
+SET helix.tenant = 'k17';
+-- 1. The caller may not add a trigger to one of the partitions.
+CREATE TABLE public.k17_a (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE public.k17_a_1 PARTITION OF public.k17_a FOR VALUES FROM (0) TO (10);
+CREATE ROLE k17_app NOLOGIN;
+GRANT USAGE ON SCHEMA helix_ai TO k17_app;
+GRANT SELECT, TRIGGER ON public.k17_a TO k17_app;
+SET ROLE k17_app;
+SELECT helix_ai.register_source('public', 'k17_a', 'k17-model', 'rev1', 'pipeline-v1');
+ERROR:  helix: k17_app has no TRIGGER privilege on partition public.k17_a_1, so TRUNCATE on it could not be refused
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 60 at RAISE
+SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 140 at PERFORM
+RESET ROLE;
+SELECT count(*) AS registrations FROM helix_ai.source WHERE table_name = 'k17_a';
+ registrations 
+---------------
+             0
+(1 row)
+
+-- 2. helix_owner may not add a trigger to a partition being attached.
+CREATE TABLE public.k17_b (id int PRIMARY KEY) PARTITION BY RANGE (id);
+SELECT helix_ai.register_source('public', 'k17_b', 'k17-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+ registered 
+------------
+ t
+(1 row)
+
+CREATE TABLE public.k17_b_1 (id int PRIMARY KEY);
+REVOKE TRIGGER ON public.k17_b_1 FROM helix_owner;
+ALTER TABLE public.k17_b ATTACH PARTITION public.k17_b_1 FOR VALUES FROM (0) TO (10);
+ERROR:  helix: TRUNCATE on partition public.k17_b_1 of registered table public.k17_b could not be refused: permission denied for table k17_b_1
+HINT:  Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.
+CONTEXT:  PL/pgSQL function _sync_partitions(regclass) line 41 at RAISE
+SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
+PL/pgSQL function _guard_ddl() line 135 at PERFORM
+SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'public.k17_b'::regclass;
+ partitions 
+------------
+          0
+(1 row)
+
+-- 3. Row-level security on the table hides rows from helix_owner, so the
+-- rows a detached partition took along cannot be told: refused.
+CREATE TABLE public.k17_c (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.k17_c_1 PARTITION OF public.k17_c FOR VALUES FROM (0) TO (10);
+SELECT helix_ai.register_source('public', 'k17_c', 'k17-model', 'rev1', 'pipeline-v1') AS k17_c_id \gset
+INSERT INTO public.k17_c VALUES (1, 'one');
+ALTER TABLE public.k17_c ENABLE ROW LEVEL SECURITY;
+CREATE POLICY k17_c_mine ON public.k17_c USING (body = 'mine');
+ALTER TABLE public.k17_c DETACH PARTITION public.k17_c_1;
+ERROR:  helix: rows left public.k17_c (a partition was detached or dropped), but helix_owner cannot read all of its rows to tell which
+HINT:  helix cannot tell whether a row-level security policy shows it every row. Make the change with row-level security off, in one transaction: BEGIN; ALTER TABLE ... DISABLE ROW LEVEL SECURITY; (the DETACH or DROP); ALTER TABLE ... ENABLE ROW LEVEL SECURITY; COMMIT. helix_owner also needs SELECT on the table.
+CONTEXT:  PL/pgSQL function _reconcile(bigint) line 23 at RAISE
+PL/pgSQL function _sync_partitions(regclass) line 20 at assignment
+SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
+PL/pgSQL function _guard_ddl() line 135 at PERFORM
+SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'public.k17_c'::regclass;
+ partitions 
+------------
+          1
+(1 row)
+
+-- With row-level security off for the change, in one transaction, it
+-- goes through and the row's value is marked deleted.
+BEGIN;
+ALTER TABLE public.k17_c DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.k17_c DETACH PARTITION public.k17_c_1;
+NOTICE:  helix: 1 value(s) of public.k17_c whose rows left the table were marked deleted
+ALTER TABLE public.k17_c ENABLE ROW LEVEL SECURITY;
+COMMIT;
+SELECT status FROM helix_ai.derived_value WHERE source_id = :k17_c_id;
+ status  
+---------
+ deleted
+(1 row)
+
+-- With no live value there is nothing to tell: allowed even with
+-- row-level security on.
+CREATE TABLE public.k17_c_2 PARTITION OF public.k17_c FOR VALUES FROM (10) TO (20);
+DROP TABLE public.k17_c_2;
+RESET helix.tenant;
+DROP TABLE public.k17_a, public.k17_b, public.k17_b_1, public.k17_c, public.k17_c_1 CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to view k17_c_ai
+drop cascades to view k17_b_ai
+DROP OWNED BY k17_app;
+DROP ROLE k17_app;
+DELETE FROM helix_ai.tenant_member WHERE tenant = 'k17';
