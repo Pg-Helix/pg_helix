@@ -90,4 +90,16 @@ cc_run_scenario \
     setup_deadletter_locked.sql session_dl_holder.sql session_dl_claim.sql check_deadletter_locked.sql \
     || fail=1
 
+cc_run_scenario \
+    "two tenants register one table at once: one registration, the other refused as another tenant" \
+    "helix_cc_reg_$RUN_ID" \
+    setup_register_race.sql session_reg_a.sql session_reg_b.sql check_register_race.sql \
+    || fail=1
+
+cc_run_scenario \
+    "two tenants register one table at once, the second in REPEATABLE READ: it is told to retry" \
+    "helix_cc_reg_rr_$RUN_ID" \
+    setup_register_race.sql session_reg_a.sql session_reg_b_rr.sql check_register_race_rr.sql \
+    || fail=1
+
 exit $fail

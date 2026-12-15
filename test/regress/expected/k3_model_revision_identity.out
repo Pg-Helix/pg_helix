@@ -66,7 +66,7 @@ SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev1', 'pipel
 -- handed the old binding.
 SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev1', 'pipeline-v1', 768, 'l2');
 ERROR:  helix: public.revcheck is already registered for this model/revision/pipeline with different dims, metric, key columns or tracked columns
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 130 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 141 at RAISE
 -- revcheck_ai belongs to the first binding (rev1) and is never repointed
 -- by later registrations: it still shows rev1's published value.
 SELECT ai_status, ai_value FROM public.revcheck_ai WHERE id = 1;
@@ -100,6 +100,19 @@ SELECT helix_ai.register_source('public', 'revcheck_tracked', 'embed-v1', 'rev3'
 
 DROP TABLE public.revcheck_tracked CASCADE;
 NOTICE:  drop cascades to view revcheck_tracked_ai
+-- A model is named model_id:model_revision, so a ':' in model_id would
+-- make that name ambiguous ('a:b' revision 'c' and 'a' revision 'b:c'):
+-- refused (0.3.0). One in the revision is fine.
+SELECT helix_ai.register_source('public', 'revcheck', 'embed:v1', 'rev1', 'pipeline-v1', 4, 'cosine');
+ERROR:  helix: p_model_id must not contain ':' (got 'embed:v1')
+HINT:  A model is named model_id:model_revision; a ':' in the revision is fine.
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 23 at RAISE
+SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev:4', 'pipeline-v1', 4, 'cosine') IS NOT NULL AS colon_in_revision;
+ colon_in_revision 
+-------------------
+ t
+(1 row)
+
 -- One table = one tenant's registration: a second tenant registering the
 -- same table fails loudly instead of repointing revcheck_ai at its own
 -- source (whose rows RLS would hide from the first tenant). Terse, so the

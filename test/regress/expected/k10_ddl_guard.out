@@ -67,7 +67,7 @@ INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k10-b', 'helix_app'
 SET helix.tenant = 'k10-b';
 SELECT helix_ai.register_source('public', 'k10_docs', 'k10-model', 'rev1', 'pipeline-v1', p_columns => '{body}');
 ERROR:  helix: public.k10_docs is registered by another tenant: a table can be registered by one tenant only
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 82 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 93 at RAISE
 SELECT set_config('k10.source_id', :'k10_source_id', false) IS NOT NULL AS noted;
  noted 
 -------

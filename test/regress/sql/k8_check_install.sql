@@ -86,6 +86,27 @@ ALTER ROLE helix_owner BYPASSRLS;
 SELECT problem FROM helix_ai.check_install() WHERE problem LIKE 'helix_ai is owned%';
 ROLLBACK;
 
+-- More about the owner (0.3.0): it can log in, roles act as it, it has
+-- someone else's privileges; helix's event triggers off; no privilege on
+-- a registered table.
+BEGIN;
+ALTER ROLE helix_owner LOGIN;
+CREATE ROLE k8_as_owner NOLOGIN;
+GRANT helix_owner TO k8_as_owner;
+CREATE ROLE k8_lender NOLOGIN;
+GRANT k8_lender TO helix_owner;
+ALTER EVENT TRIGGER helix_ai_guard_rewrite DISABLE;
+SELECT problem FROM helix_ai.check_install()
+WHERE problem LIKE 'helix_ai is owned by helix_owner, which can log in%' OR problem LIKE '%k8_as_owner%'
+   OR problem LIKE '%k8_lender%' OR problem LIKE 'event trigger%' ORDER BY 1;
+ROLLBACK;
+CREATE TABLE public.k8_noread (id int PRIMARY KEY);
+SET helix.tenant = 'k4-tenant';
+SELECT helix_ai.register_source('public', 'k8_noread', 'k8-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
+REVOKE SELECT ON public.k8_noread FROM helix_owner;
+SELECT regexp_replace(problem, 'source \d+', 'source <id>') AS problem FROM helix_ai.check_install() WHERE problem LIKE '%k8_noread%';
+DROP TABLE public.k8_noread CASCADE;
+
 -- The owner sees every tenant's registrations, with or without a tenant
 -- set, so it has no such note to make.
 SET ROLE helix_owner;

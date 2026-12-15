@@ -26,7 +26,7 @@ Views:
 
 ## Registering a table
 
-`register_source` installs a capture trigger and a `TRUNCATE` guard on the table and creates the `<table>_ai` view. Each source registration is one model and pipeline on one table. A repeat call with the same arguments returns the same id. `p_target_model` in `claim_job` is `<model_id>:<model_revision>`.
+`register_source` installs a capture trigger and a `TRUNCATE` guard on the table and creates the `<table>_ai` view. Each source registration is one model and pipeline on one table. A repeat call with the same arguments returns the same id. `p_target_model` in `claim_job` is `<model_id>:<model_revision>`; `model_id` may not contain `:`, so that name means one model only.
 
 **Tracked columns.** `p_columns => '{body}'` makes the row's digest cover the key and those columns only. A change to any other column queues no job and leaves a `ready` value `ready`. `get_job_input` then returns only the key and the tracked columns, so a worker never receives the rest of the row, such as a column holding personal data. Without `p_columns` the whole row is used. A repeat call must name the same columns.
 

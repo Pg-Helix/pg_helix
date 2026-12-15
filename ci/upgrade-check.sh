@@ -129,3 +129,21 @@ dropdb helix_up_repair
 [ "$repair" = "1:stale:1 2:pending:1" ] || { cat "$out/repair.txt"; echo "upgrade repair check FAILED: '$repair'"; exit 1; }
 grep -q '2 value(s) that were waiting' "$out/repair.txt" || { cat "$out/repair.txt"; echo "upgrade repair check FAILED: no warning"; exit 1; }
 echo "upgrade repair ok: 0.2.0 values waiting with no job, or not fitting dims, are queued again by 0.2.0 -> $to"
+
+# A 0.2.0 registration whose model_id has a ':' (0.3.0 refuses one: model
+# names would be ambiguous) stops the upgrade with a hint.
+dropdb --if-exists helix_up_colon
+createdb helix_up_colon
+$PSQL -d helix_up_colon -c "CREATE EXTENSION helix VERSION '0.2.0'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'a:b', 'c', 'p1')" > /dev/null
+if $PSQL -d helix_up_colon -c "ALTER EXTENSION helix UPDATE TO '$to'" 2> "$out/colon.txt"; then
+    echo "upgrade colon check FAILED: the upgrade accepted a model_id with ':'"; exit 1
+fi
+grep -q "model_id contains ':'" "$out/colon.txt" || { cat "$out/colon.txt"; echo "upgrade colon check FAILED: wrong error"; exit 1; }
+[ "$($PSQL -d helix_up_colon -XAtc "SELECT extversion FROM pg_extension WHERE extname = 'helix'")" = 0.2.0 ] \
+    || { echo "upgrade colon check FAILED: extension version changed"; exit 1; }
+dropdb helix_up_colon
+echo "upgrade refusal ok: a model_id with ':' stops 0.2.0 -> $to"

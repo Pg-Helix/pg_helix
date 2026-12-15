@@ -6,6 +6,7 @@
 
 - `helix_ai.check_consistency(source_id)` lists values and jobs that break helix's invariants: a pending or stale value with no open job, an open job for a deleted value or for other content than its value, a value whose row is gone, a ready value computed from other content than its row has, or one that does not fit `dims`. It reads every value and row of the tables it checks; the owner and superusers run it. CI runs it after every concurrency scenario and at the end of the regression suite.
 - `check_install()` reports `tenant_member` and `worker_grant` rows with no member, which admit every role (an upgrade from 0.1.0 adds them so that nothing stops working). `docs/setup.md` shows how to replace them.
+- `check_install()` also reports an owner that can log in, roles that are members of the owner or that it is a member of, helix's event triggers missing or disabled, and registered tables the owner has no `SELECT` or `TRIGGER` privilege on.
 - `helix_ai.requeue_waiting(source_id, batch)` gives each value left `pending` or `stale` with no open job a job for its row as it is now, or marks it deleted if its row is gone. It is owner-only and reads all of the registration's values.
 
 ### Changed
@@ -30,12 +31,16 @@
 - Unlogged and temporary tables could be registered, though a crash or the session's end empties them with no row trigger firing. `register_source` refuses them, and making a registered table or one of its partitions unlogged is refused. (`k16_ddl_guard_2`)
 - Unsafe set-ups of partitioned tables were only warned about. A partition that the TRUNCATE guard could not be added to (no `TRIGGER` privilege) was registered or attached unguarded. When row-level security hid rows from `helix_owner`, a partition was detached or dropped and its rows' values stayed `ready`. These are refused now. (`k17_partition_strict`, `k4_partitioned`)
 
+- A model is named `model_id:model_revision` (jobs, worker grants, `claim_job`), so `model_id` `a:b` with revision `c` and `a` with revision `b:c` were the same model `a:b:c`. `register_source` refuses a `:` in `model_id`. (`k3_model_revision_identity`)
+- Two tenants registering the same table at the same moment: the second got an internal error (a duplicate key in `pg_type`) instead of the one-tenant refusal. Registrations of one table now wait for each other before that check. (concurrency "two tenants register one table at once")
+
 ### Upgrade notes (from 0.2.0)
 
 - The upgrade queues values 0.2.0 left `pending` or `stale` with no job, and `ready` values that do not fit `dims`, with a `WARNING` (it reads all of helix's values). Then check with `SELECT * FROM helix_ai.check_consistency()` (it reads every registered row).
 - After upgrading, adding a column to a table registered for the whole row is refused (see Fixed). To allow that, the extension owner removes the registration (`DELETE FROM helix_ai.source WHERE id = ...`) and registers the table again with `p_columns`. The upgrade warns about registered unlogged tables.
 - After a dump and restore, run the post-install ownership script, as before: it now also stores again what each registration covers.
 - Partitions are stricter (see Fixed): creating or attaching one that `helix_owner` has no `TRIGGER` privilege on now fails, and so does detaching or dropping one while row-level security is on for the partitioned table and any value is live (see `docs/setup.md`, Partitioned tables). The upgrade warns about partitions 0.2.0 left without a TRUNCATE guard.
+- The upgrade stops if a registration's `model_id` contains `:`, with a hint to register again under another one first.
 - `backfill` has a new signature (an added last parameter, `p_restart`); calls without it work as before. The function is dropped and created again with its default privileges (`EXECUTE` for PUBLIC), so `GRANT`s or `REVOKE`s you made on it yourself must be made again.
 - Leases held while upgrading end: their workers get `stale_lease`, and the jobs can be claimed again once the old deadline passes.
 - The upgrade re-creates every helix function (`CREATE OR REPLACE`). Privileges you changed on them are kept; settings you added with `ALTER FUNCTION ... SET` are reset.
