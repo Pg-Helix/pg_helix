@@ -39,7 +39,7 @@ To run the reference worker against that database:
 python3 examples/worker.py --dsn "dbname=helix_quickstart" --model embed-demo:rev1 --dims 3 --role helix_worker
 ```
 
-[`examples/worker.py`](../examples/worker.py) needs Python and psycopg 3. It claims a job, reads its input, runs the model and publishes, one call per transaction. It handles every outcome, and if the model fails it gives the lease back with `fail_job`. With `--once` it exits when no job is left. Its model is a deterministic stand-in: put your model call in `run_model`.
+[`examples/worker.py`](../examples/worker.py) needs Python and psycopg 3. It claims a job, reads its input, runs the model and publishes, one call per transaction. It handles every outcome, and if the model fails it gives the lease back with `fail_job`. With `--once` it exits when there is nothing it can claim now (a job waiting out a retry delay, or leased by another worker, is left). Its model is a deterministic stand-in that gives any number of dimensions (`--self-test` checks it, with no database or psycopg): put your model call in `run_model`. Each line it prints names the step and its outcome.
 
 ## Roles
 
