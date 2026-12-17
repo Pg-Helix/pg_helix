@@ -299,6 +299,11 @@ BEGIN
                         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p_value) AS e WHERE jsonb_typeof(e) <> 'number'), false) THEN
         RAISE EXCEPTION 'helix: invalid_value: this binding takes a JSON array of % numbers', v_source.dims;
     END IF;
+    -- No binding takes SQL NULL (0.3.1): 'ready' with no value would read
+    -- as a value never computed. JSON null ('null'::jsonb) is a value.
+    IF p_value IS NULL THEN
+        RAISE EXCEPTION 'helix: invalid_value: p_value is NULL; publish a JSON value (''null''::jsonb for none)';
+    END IF;
 
     -- The sidecar row is locked and matches this job: store the value.
     UPDATE helix_ai.derived_value
@@ -430,6 +435,7 @@ BEGIN
 
     SELECT * INTO v_source FROM helix_ai.source WHERE id = v_job.source_id;
     PERFORM helix_ai._key_types(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass, v_source.key_columns);
+    PERFORM helix_ai._check_reads(format('%I.%I', v_source.schema_name, v_source.table_name)::regclass);
 
     FOREACH v_col IN ARRAY v_source.key_columns LOOP
         v_conds := v_conds || format('%I = %L', v_col, v_job.source_key ->> v_col);

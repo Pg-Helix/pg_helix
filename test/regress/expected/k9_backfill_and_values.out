@@ -122,7 +122,7 @@ RESET ROLE;
 -- No value could ever fit a registration with dims <= 0.
 SELECT helix_ai.register_source('public', 'k9_old', 'k9-model', 'rev2', 'pipeline-v1', 0);
 ERROR:  helix: p_dims must be positive, not 0
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 13 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 15 at RAISE
 RESET helix.tenant;
 DROP TABLE public.k9_old CASCADE;
 NOTICE:  drop cascades to view k9_old_ai

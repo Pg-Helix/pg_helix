@@ -11,8 +11,9 @@ CREATE TABLE public.k16_whole (id int PRIMARY KEY, body text, extra text);
 SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
 ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
 ALTER TABLE public.k16_whole DROP COLUMN extra CASCADE;
--- A default for new rows, or a column's new name, changes no existing
--- row's content: allowed. So does renaming a type a column uses.
+-- A default for new rows changes no existing row's content: allowed. So
+-- does renaming a type a column uses. A column's new name changes what a
+-- worker is given (the row with its column names): refused (0.3.1).
 ALTER TABLE public.k16_whole ALTER COLUMN body SET DEFAULT 'empty';
 ALTER TABLE public.k16_whole RENAME COLUMN extra TO more;
 CREATE TYPE public.k16_mood AS ENUM ('calm', 'busy');

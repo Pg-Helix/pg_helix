@@ -92,6 +92,20 @@ AS $$
     FROM helix_ai.source s JOIN registered r ON r.id = s.id
     WHERE r.relid IS NOT NULL AND s.columns_signature IS NULL
     UNION ALL
+    -- 0.3.1: a record from before 0.3.1, which lacks column names.
+    SELECT format('registered table %I.%I (source %s) has a record of its columns from an older version: run helix_post_install_ownership.sql again', s.schema_name, s.table_name, s.id)
+    FROM helix_ai.source s JOIN registered r ON r.id = s.id
+    WHERE r.relid IS NOT NULL AND NOT (s.columns_signature::jsonb -> 0) ? 'name'
+    UNION ALL
+    -- 0.3.1: what capture cannot follow, and code helix would run as its owner.
+    SELECT format('registered table %s (source %s): %s', r.relid::regclass, s.id, helix_ai._table_problem(r.relid, s.key_columns, s.tracked_columns))
+    FROM helix_ai.source s JOIN registered r ON r.id = s.id
+    WHERE r.relid IS NOT NULL AND helix_ai._table_problem(r.relid, s.key_columns, s.tracked_columns) IS NOT NULL
+    UNION ALL
+    SELECT format('registered table %s (source %s): %s; helix runs it as its owner, which acts for every tenant', r.relid::regclass, r.id, helix_ai._code_problem(ARRAY[r.relid]))
+    FROM registered r
+    WHERE r.relid IS NOT NULL AND helix_ai._code_problem(ARRAY[r.relid]) IS NOT NULL
+    UNION ALL
     -- Rows that admit every role (0.3.0): an upgrade from 0.1.0 adds them so
     -- that nothing stops working; they should be replaced.
     SELECT format('tenant %L admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row', m.tenant)
@@ -258,6 +272,7 @@ BEGIN
     IF v_relid IS NULL THEN
         RAISE EXCEPTION 'helix: the table of source % no longer exists', p_source_id;
     END IF;
+    PERFORM helix_ai._check_reads(v_relid);
     -- A row it cannot see would look gone.
     IF NOT helix_ai._reads_all_rows(v_relid) THEN
         RAISE EXCEPTION 'helix: % cannot read every row of %', current_user, v_relid::regclass;

@@ -19,7 +19,7 @@ $PSQL -d helix_fresh -c "CREATE EXTENSION helix" -f sql/helix_post_install_owner
 $PSQL -d helix_fresh -f ci/catalog.sql > "$out/fresh.txt"
 dropdb helix_fresh
 
-for from in 0.1.0 0.2.0; do
+for from in 0.1.0 0.2.0 0.3.0; do
     [ "$from" = "$to" ] && continue
     dropdb --if-exists "helix_up_$from"
     createdb "helix_up_$from"
@@ -147,3 +147,54 @@ grep -q "model_id contains ':'" "$out/colon.txt" || { cat "$out/colon.txt"; echo
     || { echo "upgrade colon check FAILED: extension version changed"; exit 1; }
 dropdb helix_up_colon
 echo "upgrade refusal ok: a model_id with ':' stops 0.2.0 -> $to"
+
+# A 0.3.0 registration whose table has code helix would run as its owner
+# (here a row-level security policy for everyone calling a function an
+# ordinary role owns: 0.3.1 refuses it) stops the upgrade with a hint. Given
+# to application roles only, the policy no longer applies to helix's owner:
+# the upgrade then goes through.
+$PSQL -d postgres -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'helix_up_code_app') THEN CREATE ROLE helix_up_code_app NOLOGIN; END IF; END \$\$"
+dropdb --if-exists helix_up_code
+createdb helix_up_code
+$PSQL -d helix_up_code -c "CREATE EXTENSION helix VERSION '0.3.0'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'm', 'rev1', 'p1')" \
+    -c "CREATE FUNCTION public.app_fn() RETURNS boolean LANGUAGE sql AS 'SELECT true'" \
+    -c "ALTER FUNCTION public.app_fn() OWNER TO helix_up_code_app" \
+    -c "ALTER TABLE public.r ENABLE ROW LEVEL SECURITY" -c "CREATE POLICY app_rows ON public.r USING (public.app_fn())" > /dev/null
+if $PSQL -d helix_up_code -c "ALTER EXTENSION helix UPDATE TO '$to'" 2> "$out/code.txt"; then
+    echo "upgrade code check FAILED: the upgrade accepted a policy helix would run as its owner"; exit 1
+fi
+grep -q "policy app_rows on table public.r uses function public.app_fn(), owned by helix_up_code_app" "$out/code.txt" \
+    || { cat "$out/code.txt"; echo "upgrade code check FAILED: wrong error"; exit 1; }
+[ "$($PSQL -d helix_up_code -XAtc "SELECT extversion FROM pg_extension WHERE extname = 'helix'")" = 0.3.0 ] \
+    || { echo "upgrade code check FAILED: extension version changed"; exit 1; }
+$PSQL -d helix_up_code -c "ALTER POLICY app_rows ON public.r TO helix_up_code_app" \
+    -c "ALTER EXTENSION helix UPDATE TO '$to'" -f sql/helix_post_install_ownership.sql > /dev/null
+[ "$($PSQL -d helix_up_code -XAtc "SELECT extversion FROM pg_extension WHERE extname = 'helix'")" = "$to" ] \
+    || { echo "upgrade code check FAILED: the upgrade did not go through once the policy was fixed"; exit 1; }
+dropdb helix_up_code
+echo "upgrade refusal ok: code helix would run as its owner stops 0.3.0 -> $to, until it is fixed"
+
+# A 0.3.0 registration whose changes 0.3.1 knows capture cannot follow
+# (here a table inheriting from it) stops the upgrade with a hint; without
+# the inheriting table it goes through.
+dropdb --if-exists helix_up_inherit
+createdb helix_up_inherit
+$PSQL -d helix_up_inherit -c "CREATE EXTENSION helix VERSION '0.3.0'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'm', 'rev1', 'p1')" \
+    -c "CREATE TABLE public.r_child () INHERITS (public.r)" > /dev/null
+if $PSQL -d helix_up_inherit -c "ALTER EXTENSION helix UPDATE TO '$to'" 2> "$out/inherit.txt"; then
+    echo "upgrade inherit check FAILED: the upgrade accepted a table inheriting from a registered one"; exit 1
+fi
+grep -q "table public.r_child inherits from it" "$out/inherit.txt" || { cat "$out/inherit.txt"; echo "upgrade inherit check FAILED: wrong error"; exit 1; }
+$PSQL -d helix_up_inherit -c "DROP TABLE public.r_child" -c "ALTER EXTENSION helix UPDATE TO '$to'" -f sql/helix_post_install_ownership.sql > /dev/null
+[ "$($PSQL -d helix_up_inherit -XAtc "SELECT extversion FROM pg_extension WHERE extname = 'helix'")" = "$to" ] \
+    || { echo "upgrade inherit check FAILED: the upgrade did not go through once the table was fixed"; exit 1; }
+dropdb helix_up_inherit
+echo "upgrade refusal ok: a table capture cannot follow stops 0.3.0 -> $to, until it is fixed"

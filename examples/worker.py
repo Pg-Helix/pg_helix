@@ -43,6 +43,16 @@ def give_back(conn, job_id, epoch, error: str) -> str:
     return "fail_job: lease given back" if released else "fail_job: lease already lost"
 
 
+JOB_ERRORS = ("stale_source", "lease_invalid", "not_granted", "input_too_large", "invalid_value")
+
+
+def job_error(e) -> bool:
+    """Is this database error helix refusing this one job (give its lease
+    back), rather than something every job would meet (stop the worker)?"""
+    msg = (e.diag.message_primary or "") if e.diag else ""
+    return msg.startswith(tuple(f"helix: {code}:" for code in JOB_ERRORS))
+
+
 def call(conn, sql, *args):
     with conn.cursor() as cur:
         cur.execute(sql, args)
@@ -62,10 +72,14 @@ def work_one(conn, model: str, dims: int, lease: int) -> bool:
 
     try:
         row = call(conn, "SELECT helix_ai.get_job_input(%s, %s)", job_id, epoch)[0]
-    except psycopg.errors.RaiseException as e:
-        # stale_source (the row changed or was deleted), lease_invalid or
-        # not_granted: nothing to do; helix has queued what is needed.
-        print(f"{job_id}: get_job_input: skipped: {e.diag.message_primary}")
+    except psycopg.DatabaseError as e:
+        if not job_error(e):
+            raise  # not about this job (a lost connection, an install problem, ...): stop
+        # stale_source (the row changed or was deleted), lease_invalid,
+        # not_granted or input_too_large: give the lease back (a no-op if it
+        # is already lost), so the job is retried or dead-lettered with its
+        # error recorded rather than left leased.
+        print(f"{job_id}: get_job_input: refused: {e.diag.message_primary}; {give_back(conn, job_id, epoch, e.diag.message_primary)}")
         return True
 
     try:
@@ -77,7 +91,9 @@ def work_one(conn, model: str, dims: int, lease: int) -> bool:
     try:
         outcome = call(conn, "SELECT helix_ai.publish_result(%s, %s, %s, %s, %s, %s)::text",
                        job_id, epoch, digest, target, pipeline, json.dumps(value))[0]
-    except psycopg.errors.RaiseException as e:
+    except psycopg.DatabaseError as e:
+        if not job_error(e):
+            raise
         # invalid_value (wrong shape for the binding) or not_granted.
         print(f"{job_id}: publish_result: refused: {e.diag.message_primary}; {give_back(conn, job_id, epoch, e.diag.message_primary)}")
         return True

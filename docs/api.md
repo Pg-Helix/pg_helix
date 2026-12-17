@@ -79,7 +79,7 @@ A value is never left `pending` or `stale` without an open job. `check_consisten
 | `tombstoned` | the row was deleted |
 | `dead_lettered` | the job ran out of attempts |
 
-For a registration with `p_dims`, `publish_result` raises `helix: invalid_value: ...` unless the value is a JSON array of exactly `p_dims` numbers. The job stays leased, so it is retried after its lease runs out, and dead-lettered if it keeps failing.
+For a registration with `p_dims`, `publish_result` raises `helix: invalid_value: ...` unless the value is a JSON array of exactly `p_dims` numbers. Without `p_dims`, it raises the same for SQL NULL (0.3.1): publish `'null'::jsonb` for no value. The job stays leased, so it is retried after its lease runs out, and dead-lettered if it keeps failing.
 
 ## Internal functions
 

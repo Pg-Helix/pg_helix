@@ -11,7 +11,7 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 -- A partition cannot be registered on its own.
 SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k4_pt_1 is a partition; register its partitioned table instead
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 60 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 62 at RAISE
 -- A role that may not register it (here not even a tenant member) learns
 -- nothing about the table.
 SET ROLE helix_worker;
@@ -19,7 +19,7 @@ SELECT helix_ai.register_source('public', 'k4_pt_1', 'k4-part-model', 'rev1', 'p
 ERROR:  helix: role helix_worker is not a member of tenant 'k4-tenant'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 15 at assignment
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 17 at assignment
 RESET ROLE;
 -- A row in the reordered partition: the worker gets its input (the digest
 -- is of the row as the parent returns it) and publishes it.
@@ -107,7 +107,7 @@ ERROR:  helix: TRUNCATE on partition public.k4_pt_4 of registered table public.k
 HINT:  Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.
 CONTEXT:  PL/pgSQL function _sync_partitions(regclass) line 41 at RAISE
 SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
-PL/pgSQL function _guard_ddl() line 135 at PERFORM
+PL/pgSQL function _guard_ddl() line 169 at PERFORM
 -- Attached behind the guard's back (as 0.2.0 allowed): register_source
 -- refuses it too.
 ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
@@ -118,7 +118,7 @@ ERROR:  helix: TRUNCATE on partition public.k4_pt_4 could not be refused: permis
 HINT:  Grant helix_owner TRIGGER on the partition and USAGE on its schema, then try again.
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 66 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 166 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 195 at PERFORM
 -- A caller with TRIGGER on the table but not on a partition cannot
 -- register it (0.3.0; 0.2.0 registered it and left the partition unguarded).
 CREATE ROLE k4_part_app;
@@ -135,7 +135,7 @@ SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pip
 ERROR:  helix: k4_part_app has no TRIGGER privilege on partition public.k4_pt_4, so TRUNCATE on it could not be refused
 CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 60 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 166 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 195 at PERFORM
 RESET ROLE;
 SELECT c.relname, count(g.tgname) AS truncate_guards
 FROM pg_partition_tree('public.k4_pt') t JOIN pg_class c ON c.oid = t.relid

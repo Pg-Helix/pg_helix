@@ -73,6 +73,44 @@ $$;
 
 REVOKE ALL ON FUNCTION helix_ai._check_key(name[], jsonb) FROM PUBLIC;
 
+-- _table_problem (0.3.1): what makes table p_relid, registered with key
+-- p_key and tracked columns p_tracked (NULL: the whole row), unfit for
+-- capture, or NULL:
+--   a table inheriting from it (INHERITS, not a partition): its rows are
+--     read as the table's, but its writes fire no trigger of the table's;
+--   a covered virtual generated column (PostgreSQL 18): a row trigger's NEW
+--     does not hold it, so the trigger's digest never matches a read's;
+--   a covered column of a reg* type (regclass, ...): its text names a
+--     catalog object, so renaming that object changes the row's text with
+--     no write.
+CREATE OR REPLACE FUNCTION helix_ai._table_problem(p_relid oid, p_key name[], p_tracked name[])
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(
+        (SELECT format('table %s inherits from it: its rows would be read as this table''s, but changes to them are not captured', c.oid::regclass)
+         FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = p_relid AND NOT c.relispartition
+         ORDER BY c.oid LIMIT 1),
+        (SELECT format('column %I is a virtual generated column, which a row trigger does not see; leave it out with p_columns', a.attname)
+         FROM pg_attribute a
+         WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = 'v'
+           AND (p_tracked IS NULL OR a.attname = ANY (p_key || p_tracked))
+         ORDER BY a.attnum LIMIT 1),
+        (SELECT format('column %I holds a %s, whose text changes when the object it names is renamed; leave it out with p_columns', a.attname, tp.typ::regtype)
+         FROM pg_attribute a, helix_ai._type_paths(a.atttypid) AS tp
+         WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped
+           AND (p_tracked IS NULL OR a.attname = ANY (p_key || p_tracked))
+           AND tp.typ IN ('regclass'::regtype, 'regtype'::regtype, 'regproc'::regtype, 'regprocedure'::regtype,
+                          'regoper'::regtype, 'regoperator'::regtype, 'regnamespace'::regtype, 'regrole'::regtype,
+                          'regconfig'::regtype, 'regdictionary'::regtype, 'regcollation'::regtype)
+         ORDER BY a.attnum LIMIT 1))
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._table_problem(oid, name[], name[]) FROM PUBLIC;
+
 -- _source_key_expr builds the SQL text of the jsonb object expression the
 -- enriched view joins on, from the FROM-clause alias it reads columns from
 -- (e.g. "src"). It must produce the same text _row_key_jsonb does. Key
@@ -184,6 +222,8 @@ DECLARE
     v_existing    helix_ai.source%ROWTYPE;
     v_part        regclass;
     v_tracked     name[];
+    v_problem     text;
+    v_col         name;
 BEGIN
     IF p_dims IS NOT NULL AND p_dims <= 0 THEN
         -- publish_result takes exactly dims numbers: none would ever fit.
@@ -286,6 +326,33 @@ BEGIN
         IF v_tracked = '{}' THEN
             -- The key alone never changes: the value would never go stale.
             RAISE EXCEPTION 'helix: p_columns must name at least one column of %.% besides its key', p_schema, p_table;
+        END IF;
+    END IF;
+
+    -- What capture cannot follow, and code helix would run as its owner
+    -- for every tenant (0.3.1).
+    v_problem := helix_ai._table_problem(v_relid, v_key_columns, v_tracked);
+    IF v_problem IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: %.% cannot be registered: %', p_schema, p_table, v_problem;
+    END IF;
+    v_problem := helix_ai._code_problem(ARRAY[v_relid]);
+    IF v_problem IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: %.% cannot be registered: % (helix would run it as its owner, which acts for every tenant)', p_schema, p_table, v_problem
+            USING HINT = 'Only functions owned by a superuser or by helix_ai''s owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).';
+    END IF;
+
+    -- The first registration of this table in this tenant creates
+    -- <table>_ai (0.3.1: refused up front when that view cannot be made).
+    IF NOT EXISTS (SELECT 1 FROM helix_ai.source WHERE tenant = v_tenant AND schema_name = p_schema AND table_name = p_table) THEN
+        IF octet_length(p_table) > 60 THEN
+            RAISE EXCEPTION 'helix: the name of %.% is longer than 60 bytes, so its view %_ai would be cut short', p_schema, p_table, p_table;
+        END IF;
+        SELECT a.attname INTO v_col FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname IN ('ai_value', 'ai_status', 'ai_generated_at')
+        ORDER BY a.attnum LIMIT 1;
+        IF v_col IS NOT NULL THEN
+            RAISE EXCEPTION 'helix: %.% has a column named %, which its view %_ai adds', p_schema, p_table, v_col, p_table
+                USING HINT = 'The view adds ai_value, ai_status and ai_generated_at; rename that column first.';
         END IF;
     END IF;
 

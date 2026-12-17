@@ -66,7 +66,7 @@ SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev1', 'pipel
 -- handed the old binding.
 SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev1', 'pipeline-v1', 768, 'l2');
 ERROR:  helix: public.revcheck is already registered for this model/revision/pipeline with different dims, metric, key columns or tracked columns
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 141 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 170 at RAISE
 -- revcheck_ai belongs to the first binding (rev1) and is never repointed
 -- by later registrations: it still shows rev1's published value.
 SELECT ai_status, ai_value FROM public.revcheck_ai WHERE id = 1;
@@ -79,8 +79,8 @@ SELECT ai_status, ai_value FROM public.revcheck_ai WHERE id = 1;
 -- (0.3.0: it changes every row's content).
 ALTER TABLE public.revcheck ADD COLUMN lang text;
 ERROR:  helix: public.revcheck is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
 -- A column added after the first registration must not break a later
 -- binding for the same table (here registered with tracked columns, which
 -- lets a column be added).
@@ -106,7 +106,7 @@ NOTICE:  drop cascades to view revcheck_tracked_ai
 SELECT helix_ai.register_source('public', 'revcheck', 'embed:v1', 'rev1', 'pipeline-v1', 4, 'cosine');
 ERROR:  helix: p_model_id must not contain ':' (got 'embed:v1')
 HINT:  A model is named model_id:model_revision; a ':' in the revision is fine.
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 23 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 25 at RAISE
 SELECT helix_ai.register_source('public', 'revcheck', 'embed-v1', 'rev:4', 'pipeline-v1', 4, 'cosine') IS NOT NULL AS colon_in_revision;
  colon_in_revision 
 -------------------
