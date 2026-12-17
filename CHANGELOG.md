@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 (unreleased)
+## 0.3.1 (2026-12-17)
 
 Fixes from an adversarial review of 0.3.0. Each was reproduced on 0.3.0 first.
 
