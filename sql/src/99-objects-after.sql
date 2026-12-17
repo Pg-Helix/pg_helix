@@ -44,8 +44,14 @@ CREATE POLICY source_owner_reads_all ON helix_ai.source FOR SELECT
 CREATE POLICY source_owner_deletes ON helix_ai.source FOR DELETE
     USING (current_user = (SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'helix_ai'));
 
+-- 0.3.1: CREATE TRIGGER (CREATE OR REPLACE TRIGGER), and the commands that
+-- can add code helix's reads of a registered table would run (see
+-- _code_problem).
 CREATE EVENT TRIGGER helix_ai_guard_ddl ON ddl_command_end
-    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA', 'ALTER TRIGGER', 'ALTER TYPE')
+    WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER SCHEMA', 'ALTER TRIGGER', 'ALTER TYPE', 'CREATE TRIGGER',
+                 'CREATE POLICY', 'ALTER POLICY', 'CREATE INDEX', 'CREATE STATISTICS', 'ALTER STATISTICS', 'CREATE CAST',
+                 'CREATE VIEW', 'ALTER VIEW', 'ALTER DOMAIN', 'ALTER OPERATOR', 'CREATE FUNCTION', 'ALTER FUNCTION',
+                 'CREATE RULE')
     EXECUTE FUNCTION helix_ai._guard_ddl();
 
 CREATE EVENT TRIGGER helix_ai_guard_rewrite ON table_rewrite

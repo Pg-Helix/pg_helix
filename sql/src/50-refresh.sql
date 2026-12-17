@@ -49,6 +49,7 @@ BEGIN
     IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on source % to request a refresh', p_source_id;
     END IF;
+    PERFORM helix_ai._check_reads(v_relid);
 
     -- The caller's key finds the row (read in the caller's own settings,
     -- like any WHERE clause: an untyped literal takes the column's base
@@ -266,6 +267,7 @@ BEGIN
     IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
         RAISE EXCEPTION 'helix: insufficient privilege on source % to backfill it', p_source_id;
     END IF;
+    PERFORM helix_ai._check_reads(v_relid);
     v_types := helix_ai._key_types(v_relid, v_source.key_columns);
 
     -- Where the walk is, with the registration's row version read in the

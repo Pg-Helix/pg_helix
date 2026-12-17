@@ -15,17 +15,21 @@ SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pip
 
 ALTER TABLE public.k16_whole ADD COLUMN lang text DEFAULT 'en';
 ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
 ALTER TABLE public.k16_whole DROP COLUMN extra CASCADE;
 NOTICE:  drop cascades to view k16_whole_ai
 ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
--- A default for new rows, or a column's new name, changes no existing
--- row's content: allowed. So does renaming a type a column uses.
+HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
+-- A default for new rows changes no existing row's content: allowed. So
+-- does renaming a type a column uses. A column's new name changes what a
+-- worker is given (the row with its column names): refused (0.3.1).
 ALTER TABLE public.k16_whole ALTER COLUMN body SET DEFAULT 'empty';
 ALTER TABLE public.k16_whole RENAME COLUMN extra TO more;
+ERROR:  helix: public.k16_whole is registered: the columns its values are computed from must stay as they are (the whole row)
+HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
 CREATE TYPE public.k16_mood AS ENUM ('calm', 'busy');
 CREATE TABLE public.k16_typed (id int PRIMARY KEY, mood public.k16_mood);
 SELECT helix_ai.register_source('public', 'k16_typed', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
@@ -40,9 +44,9 @@ ALTER TABLE public.k16_typed ALTER COLUMN mood SET DEFAULT 'calm';
 -- has it.
 ALTER TYPE public.k16_feeling ADD VALUE 'tired';
 ALTER TYPE public.k16_feeling RENAME VALUE 'calm' TO 'relaxed';
-ERROR:  helix: public.k16_typed is registered and uses type public.k16_feeling: this change would change its rows' content with no row trigger firing
-HINT:  Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 27 at RAISE
+ERROR:  helix: public.k16_typed is registered and uses type public.k16_feeling: this change would change its rows' content (or a worker's input) with no row trigger firing
+HINT:  Adding an enum label or renaming a type is fine; renaming a label of an enum, or changing a composite type, that a registered table uses is not supported.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 37 at RAISE
 -- To add a column, replace the whole-row registration with one that has
 -- p_columns, in one transaction. Removing it alone leaves <table>_ai,
 -- which a new registration reports clearly.
@@ -52,7 +56,7 @@ DELETE FROM helix_ai.source WHERE id = :k16_whole_id;
 SELECT helix_ai.register_source('public', 'k16_whole', 'k16-model', 'rev1', 'pipeline-v1', p_columns => '{body}');
 ERROR:  helix: public.k16_whole_ai already exists, left by a registration that was removed
 HINT:  Drop that view, then register again (in one transaction with the removal, so no write meets the table unregistered).
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 158 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 187 at RAISE
 ROLLBACK;
 BEGIN;
 DROP VIEW public.k16_whole_ai;
@@ -93,15 +97,15 @@ CONTEXT:  PL/pgSQL function _guard_rewrite() line 17 at RAISE
 ALTER TABLE public.k16_tracked ALTER COLUMN words DROP EXPRESSION;
 ERROR:  helix: public.k16_tracked is registered: the columns its values are computed from must stay as they are (the key and tracked columns)
 HINT:  Changing the type or generation expression of a key or tracked column is not supported.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 108 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
 -- Permanent tables only.
 CREATE UNLOGGED TABLE public.k16_unlogged (id int PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'k16_unlogged', 'k16-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k16_unlogged is unlogged or temporary (or has such a partition, or a foreign one): only permanent tables can be registered
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 52 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 54 at RAISE
 ALTER TABLE public.k16_whole SET UNLOGGED;
 ERROR:  helix: public.k16_whole is registered: it and its partitions must stay permanent tables (not unlogged or foreign)
-CONTEXT:  PL/pgSQL function _guard_ddl() line 118 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 152 at RAISE
 CREATE TABLE public.k16_parts (id int PRIMARY KEY) PARTITION BY RANGE (id);
 CREATE TABLE public.k16_parts_1 PARTITION OF public.k16_parts FOR VALUES FROM (0) TO (10);
 SELECT helix_ai.register_source('public', 'k16_parts', 'k16-model', 'rev1', 'pipeline-v1') IS NOT NULL AS registered;
@@ -112,7 +116,7 @@ SELECT helix_ai.register_source('public', 'k16_parts', 'k16-model', 'rev1', 'pip
 
 CREATE UNLOGGED TABLE public.k16_parts_2 PARTITION OF public.k16_parts FOR VALUES FROM (10) TO (20);
 ERROR:  helix: public.k16_parts is registered: it and its partitions must stay permanent tables (not unlogged or foreign)
-CONTEXT:  PL/pgSQL function _guard_ddl() line 118 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 152 at RAISE
 -- A registered table made unlogged behind the guard's back (as 0.2.0
 -- allowed) can be made logged again: that rewrite keeps every row.
 ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
@@ -132,10 +136,10 @@ NOTICE:  helix: pg_temp_<n>.k16_temp is unlogged or temporary (or has such a par
 -- helix's triggers keep their names; other triggers can be renamed.
 ALTER TRIGGER helix_ai_capture ON public.k16_whole RENAME TO k16_capture;
 ERROR:  helix: trigger k16_capture on public.k16_whole is one of helix's: it cannot be renamed
-CONTEXT:  PL/pgSQL function _guard_ddl() line 41 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 56 at RAISE
 ALTER TRIGGER helix_ai_no_truncate ON public.k16_whole RENAME TO k16_no_truncate;
 ERROR:  helix: trigger k16_no_truncate on public.k16_whole is one of helix's: it cannot be renamed
-CONTEXT:  PL/pgSQL function _guard_ddl() line 41 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 56 at RAISE
 CREATE FUNCTION public.k16_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 CREATE TRIGGER k16_mine AFTER INSERT ON public.k16_whole FOR EACH ROW EXECUTE FUNCTION public.k16_noop();
 ALTER TRIGGER k16_mine ON public.k16_whole RENAME TO k16_still_mine;

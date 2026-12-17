@@ -249,7 +249,7 @@ HINT:  Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELE
 SELECT helix_ai.version();
  version 
 ---------
- 0.3.0
+ 0.3.1
 (1 row)
 
 SELECT s.table_name, dv.source_key, dv.status, dv.value

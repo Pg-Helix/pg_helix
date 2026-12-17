@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.1 (unreleased)
+
+Fixes from an adversarial review of 0.3.0. Each was reproduced on 0.3.0 first.
+
+| Finding on 0.3.0 | What 0.3.1 does | Checked by |
+|---|---|---|
+| A tenant's member could run its own code as `helix_owner`, which acts for every tenant: a row-level security policy calling its function, or a cast on an enum type used as a key, ran when helix read or captured the table. It could add itself to other tenants and read their rows and values. | Only trusted code (functions owned by a superuser or by `helix_owner`) may run when helix reads or captures a registered table. `register_source` refuses a table whose reads would run other code; the schema-change guard refuses adding it later; `check_install()` reports it; the upgrade stops on it. Each read checks again (a role granted to `helix_owner`, or a function's owner changed, fires no event trigger): while `helix_owner` has another role's privileges, or a table has such code, helix reads none of its rows. (The capture trigger relies on the guard; see Setup.) | `k18_break_review`, `ci/upgrade-check.sh` |
+| `CREATE OR REPLACE TRIGGER` could replace helix's triggers: updates went uncaptured, `TRUNCATE` went through. | Refused. | `k18_break_review` |
+| A table inheriting from a registered one (`INHERITS`): its rows were read, queued and computed, but their changes were not captured. | Refused: at registration, `CREATE TABLE ... INHERITS` and `ALTER TABLE ... INHERIT`; the upgrade stops on one. | `k18_break_review` |
+| PostgreSQL 18 virtual generated columns: a row trigger does not see them, so no row of such a table was ever computed. | A covered virtual generated column is refused; leave it out with `p_columns`. | `k18_break_review` (on 18) |
+| Renaming an enum label used through a domain over a domain went unnoticed. | Enum labels are recorded through domains, arrays, composites and ranges, at any depth. | `k18_break_review` |
+| Renaming a column of a whole-row registration changed what workers were given; values stayed `ready`. | Refused. | `k16_ddl_guard_2`, `k18_break_review` |
+| A change to a composite type a covered column uses (an attribute added, dropped, renamed or retyped, also a column of a table whose row type it is) went unnoticed. | Refused. | `k18_break_review` |
+| A `regclass` (or other `reg*`) column's text changed when the object it names was renamed. | A covered `reg*` column is refused; leave it out with `p_columns`. | `k18_break_review` |
+| `publish_result(..., NULL)` stored `ready` with no value. | Refused (`'null'::jsonb` is still a value). | `k18_break_review` |
+| A table with a column named `ai_value`, `ai_status` or `ai_generated_at`, or a name over 60 bytes: an unclear error, or a cut-short `<table>_ai`. | Refused with a clear error. | `k18_break_review` |
+| `examples/worker.py` left a job leased when `get_job_input` refused it (an input too large, say). | It gives the lease back with helix's error; any other error (a lost connection, an install problem) stops it, rather than using up every job's attempts. | run by hand |
+
+Also fixed: a record of a registration's columns stored by 0.3.0 and restored into 0.3.1 is read correctly, and the post-install ownership script changes the owner of the schema-change guard's functions last.
+
+Also documented: `p_max_attempts` is the claiming worker's; a row key's text must stay under about 2,600 bytes; a refused `CREATE INDEX CONCURRENTLY` leaves its invalid index behind.
+
+### Upgrade notes (0.3.0 -> 0.3.1)
+
+- The upgrade stops if helix would run code that is not trusted when it reads a registered table, and names it. Give row-level security policies that call your own functions to your application roles, and `helix_owner` a policy of its own ([Setup](docs/setup.md#roles)); then upgrade again.
+- The upgrade also stops on a registered table 0.3.1 would refuse (a table inheriting from it, a covered virtual generated or `reg*` column), and if `helix_ai`'s owner has another role's privileges; it names what to fix.
+- Each registration's record of its columns is taken again as they are now. Run the post-install ownership script afterwards, as for every upgrade; it now changes the owner of the schema-change guard's functions last.
+
 ## 0.3.0 (2026-12-17)
 
 This release answers an outside review of 0.2.0. Its points, and what this release did with each:

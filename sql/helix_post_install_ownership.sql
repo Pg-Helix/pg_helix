@@ -57,11 +57,16 @@ BEGIN
         EXECUTE format('ALTER TYPE helix_ai.%I OWNER TO helix_owner', r.typname);
     END LOOP;
 
+    -- The schema-change guard's functions last: each ALTER FUNCTION below
+    -- fires the guard, which runs as its function's owner and calls other
+    -- helix functions, so it must keep running as the superuser until
+    -- those are helix_owner's too.
     FOR r IN
         SELECT p.oid::regprocedure::text AS sig
         FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'helix_ai'
+        ORDER BY p.proname LIKE '\_guard\_%', p.oid
     LOOP
         EXECUTE format('ALTER FUNCTION %s OWNER TO helix_owner', r.sig);
     END LOOP;

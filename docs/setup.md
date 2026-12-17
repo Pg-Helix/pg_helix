@@ -48,6 +48,15 @@ python3 examples/worker.py --dsn "dbname=helix_quickstart" --model embed-demo:re
   - `SELECT, TRIGGER` on those tables.
 
   `setup.sql`'s `ALTER DEFAULT PRIVILEGES` covers only tables that the role which ran it creates later. For tables your application role creates, grant per table, or use `ALTER DEFAULT PRIVILEGES FOR ROLE <app_role>`. If an application table has row-level security, give `helix_owner` a policy that sees every row. Rows hidden from it are skipped by `backfill`, `request_refresh` and `get_job_input`; after adding such a policy, start a new backfill walk with `p_restart => true`. (`check_consistency`, `requeue_waiting`, and detaching or dropping a partition need row-level security off on the table, since helix cannot tell whether a policy shows it every row.)
+
+  helix reads registered tables, and builds keys and digests from their rows, as `helix_owner`, which acts for every tenant. So no code but trusted code may run there: functions owned by a superuser or by `helix_owner` (PostgreSQL's own, an extension's, helix's). `register_source` refuses a table whose reads would run other code, and the schema-change guard refuses a command that adds some (0.3.1). If some gets there another way (a superuser's `REASSIGN OWNED`, an index left behind by a refused `CREATE INDEX CONCURRENTLY`), helix reads none of that table's rows until it is gone, `check_install()` reports it, schema changes to that table (or to what its reads reach) are refused, and other schema changes get a `WARNING`. The capture trigger does not check again on each write: a cast on a column's type whose function a superuser gives to an ordinary role (`REASSIGN OWNED`, or `ALTER ROLE ... NOSUPERUSER` of its owner) runs on writes until it is fixed. It looks at the policies helix's reads apply (for `SELECT` or `ALL`, on tables with row-level security on, `TO PUBLIC` or to `helix_owner`), the views and tables those policies use, index expressions and predicates, statistics, `CHECK` constraints, and the casts helix makes (from a column's type to `text` or `json`, from `text` to a key's type). Give a policy that calls your own function to your application roles, and `helix_owner` a policy of its own (or have a superuser own the function, which vouches for it):
+
+  ```sql
+  CREATE POLICY app_rows ON public.notes TO app_role USING (tenant_id = app.current_tenant());
+  CREATE POLICY helix_rows ON public.notes TO helix_owner USING (true);
+  ```
+
+  `helix_owner` must have no other role's privileges: a policy for that role would apply to its reads, and granting a role fires no event trigger. While it has some, helix reads no registered table (`request_refresh`, `backfill`, `get_job_input` and detaching a partition fail), and `check_install()` reports it.
 - **`helix_worker`** is the role your worker connects as. It needs:
   - `USAGE` on schema `helix_ai`;
   - `EXECUTE` on `claim_job`, `get_job_input`, `publish_result` and `fail_job`;
@@ -152,7 +161,9 @@ A partition registered on its own in 0.1.0 keeps working, and its parent cannot 
 
 Only permanent tables can be registered: an unlogged table is emptied after a crash, and a temporary one with its session, with no row trigger firing.
 
-While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TABLE`, `ALTER SCHEMA`, `ALTER TRIGGER` and `ALTER TYPE`, and every table rewrite:
+Nor can a table be registered that another table inherits from (`INHERITS`: its rows would be read as the table's, but their changes not captured), or with a covered column that is a virtual generated column (PostgreSQL 18: a row trigger does not see it) or of a `reg*` type such as `regclass` (its text changes when the object it names is renamed). Leave such a column out with `p_columns`.
+
+While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TABLE`, `ALTER SCHEMA`, `CREATE TRIGGER`, `ALTER TRIGGER` and `ALTER TYPE`, and every table rewrite; and each command that can add code helix would run (`CREATE POLICY`, `ALTER POLICY`, `CREATE INDEX`, `CREATE STATISTICS`, `ALTER STATISTICS`, `CREATE CAST`, `CREATE VIEW`, `ALTER VIEW`, `CREATE RULE`, `ALTER DOMAIN`, `ALTER OPERATOR`, `CREATE FUNCTION`, `ALTER FUNCTION`; see [Roles](#roles)):
 
 | Change | |
 |---|---|
@@ -160,12 +171,16 @@ While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TA
 | Rename or drop a tracked column | refused |
 | Add or drop a column, when a registration of the table covers the whole row (no `p_columns`) | refused: every row's content changes with no row trigger firing |
 | Change the type or generation expression (or drop the expression) of a column the values are computed from | refused |
-| Rename a label of an enum type a covered column uses | refused |
+| Rename a column, when a registration covers the whole row | refused: a worker is given the row with its column names |
+| Rename a label of an enum type a covered column uses, also through a domain, array, composite or range | refused |
+| Add, drop, rename or retype an attribute of a composite type a covered column uses, or a column of a table whose row type it uses | refused: the row's text, or a worker's input, changes |
 | Any change that rewrites the table: a generated column's new expression, a column added with a volatile default, a type change | refused (except `SET LOGGED`) |
 | Rename the table, move it to another schema, rename its schema | refused |
-| Disable, drop or rename helix's triggers | refused |
+| Disable, drop, rename or replace (`CREATE OR REPLACE TRIGGER`) helix's triggers | refused |
+| Make a table inherit from the registered one | refused |
+| Add code helix would run as `helix_owner` (see [Roles](#roles)) | refused |
 | Make the table, or a partition, unlogged | refused |
-| Add a column (constant or no default) when every registration of the table has `p_columns`, rename a column that is not a key or tracked one, change a default, add an index or constraint, rename a type, add an enum label | allowed |
+| Add a column (constant or no default) when every registration of the table has `p_columns`, rename a column that is not a key or tracked one when every registration has `p_columns`, change a default, add an index or constraint, rename a type, add an enum label | allowed |
 | Drop a column | refused by PostgreSQL: `<table>_ai` uses every column |
 | Create, attach, detach or drop a partition | allowed (see [Partitioned tables](#partitioned-tables)) |
 | Drop the table | allowed: its registrations, values and jobs are removed |
@@ -205,6 +220,7 @@ Run it as a superuser while nothing writes to registered tables. Then run the po
 
 - **From 0.1.0.** Stored keys are re-encoded and 0.1.0's data repaired. A `ready` value stays ready only if it can be shown to be for the row as it is now (and, with `dims`, to be that many numbers); any other becomes `stale` and is computed again. The upgrade also adds a tenant member with no member for each tenant that has registrations, and a worker grant with no member, tenant or model, so nothing stops working. It prints a `WARNING` for each.
 - **From 0.2.0.** Values left waiting with no job, and `ready` values that do not fit `dims`, get a job (`WARNING`).
+- **From 0.3.0.** The upgrade stops if helix would run code that is not trusted when it reads a registered table (see [Roles](#roles)), or on a registered table 0.3.1 would refuse to register (a table inherits from it, or a covered column is a virtual generated column or a `reg*` type). Fix it, then upgrade again.
 
 Then replace the rows that admit every role with your own roles, tenant by tenant. For example, for tenant `acme`:
 

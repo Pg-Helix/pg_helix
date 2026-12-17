@@ -52,6 +52,7 @@ BEGIN
                     USING HINT = 'Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.';
             END;
         END IF;
+        PERFORM helix_ai._check_reads(p_root);
         BEGIN
             EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', v_part) INTO v_rows;
         EXCEPTION WHEN insufficient_privilege THEN
@@ -95,6 +96,7 @@ BEGIN
     IF v_relid IS NULL THEN
         RETURN 0;
     END IF;
+    PERFORM helix_ai._check_reads(v_relid);
     -- Rows hidden from helix_owner would look gone, so the rows that left
     -- cannot be told: refuse the change (0.3.0; 0.2.0 warned and left their
     -- values in place).
@@ -149,15 +151,25 @@ DECLARE
     v_tenant  text;
     v_part    regclass;
     v_problem text;
+    v_relids  oid[];
+    v_cmd     oid[];
+    cp        record;
 BEGIN
     FOR c IN
         SELECT DISTINCT d.command_tag, d.object_type, d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
-        WHERE d.object_type IN ('table', 'table column', 'schema', 'trigger', 'type')
+        WHERE d.object_type IN ('table', 'table column', 'schema', 'trigger', 'type', 'composite type', 'composite type column', 'domain')
     LOOP
         -- A type's change (an enum label renamed, say) can change the text
         -- of rows that use it with no row trigger firing (0.3.0): check
         -- every registration's covered columns.
-        IF c.object_type = 'type' THEN
+        IF c.object_type IN ('type', 'composite type', 'composite type column', 'domain')
+           -- A table whose row type a column or domain uses (0.3.1).
+           OR (c.object_type IN ('table', 'table column') AND EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_depend dep
+                       ON dep.refclassid = 'pg_catalog.pg_type'::regclass
+                      AND dep.refobjid IN (t.reltype, (SELECT a.typarray FROM pg_catalog.pg_type a WHERE a.oid = t.reltype))
+                      AND dep.deptype = 'n' AND dep.classid IN ('pg_catalog.pg_class'::regclass, 'pg_catalog.pg_type'::regclass)
+                   WHERE t.oid = c.objid)) THEN
             SELECT format('%I.%I', src.schema_name, src.table_name) INTO v_problem
             FROM helix_ai.source src
             JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
@@ -166,10 +178,15 @@ BEGIN
               AND NOT helix_ai._columns_unchanged(src.columns_signature, rel.oid, src.key_columns, src.tracked_columns)
             LIMIT 1;
             IF v_problem IS NOT NULL THEN
-                RAISE EXCEPTION 'helix: % is registered and uses type %: this change would change its rows'' content with no row trigger firing', v_problem, c.objid::regtype
-                    USING HINT = 'Adding an enum label or renaming a type is fine; renaming a label of a type a registered table uses is not supported.';
+                RAISE EXCEPTION 'helix: % is registered and uses %: this change would change its rows'' content (or a worker''s input) with no row trigger firing',
+                    v_problem, CASE WHEN c.object_type IN ('table', 'table column') THEN format('the row type of %s', c.objid::regclass)
+                                    -- A composite type's commands name its pg_class row.
+                                    WHEN c.object_type LIKE 'composite type%' THEN format('type %s', (SELECT t.reltype FROM pg_catalog.pg_class t WHERE t.oid = c.objid)::regtype)
+                                    ELSE format('type %s', c.objid::regtype) END
+                    USING HINT = 'Adding an enum label or renaming a type is fine; renaming a label of an enum, or changing a composite type, that a registered table uses is not supported.';
             END IF;
-            CONTINUE;
+            -- A table goes on to the checks below.
+            CONTINUE WHEN c.object_type NOT IN ('table', 'table column');
         END IF;
         -- helix's triggers keep their names (0.3.0): the guards find them by
         -- name, and one renamed could later be dropped unnoticed.
@@ -181,6 +198,18 @@ BEGIN
                    OR (t.tgfoid = 'helix_ai._reject_truncate()'::regprocedure AND t.tgname <> 'helix_ai_no_truncate'));
             IF v_problem IS NOT NULL THEN
                 RAISE EXCEPTION 'helix: trigger % is one of helix''s: it cannot be renamed', v_problem;
+            END IF;
+            -- CREATE OR REPLACE TRIGGER changes one in place (0.3.1).
+            SELECT format('%s on %s %s', t.tgname, t.tgrelid::regclass, helix_ai._trigger_problem(t)) INTO v_problem
+            FROM pg_catalog.pg_trigger t
+            WHERE t.oid = c.objid AND t.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
+              AND helix_ai._trigger_problem(t) IS NOT NULL
+              AND EXISTS (SELECT 1 FROM helix_ai.source src
+                          JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+                          JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
+                          WHERE rel.oid = t.tgrelid OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(t.tgrelid)));
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: trigger %: helix''s triggers must stay as helix made them while a table is registered', v_problem;
             END IF;
             CONTINUE;
         END IF;
@@ -210,7 +239,9 @@ BEGIN
             JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name
             WHERE (rel.oid = c.objid
                    OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_ancestors(c.objid))
-                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.objid)))
+                   OR rel.oid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.objid))
+                   -- A table made to inherit from a registered one (0.3.1).
+                   OR rel.oid IN (SELECT i.inhparent FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.objid))
               AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
                           WHERE t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0)
             ORDER BY src.id
@@ -250,8 +281,13 @@ BEGIN
                 RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
                     s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
                     USING HINT = CASE WHEN s.tracked_columns IS NULL
-                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row. To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
                                       ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
+            END IF;
+            -- What capture cannot follow (0.3.1): see _table_problem.
+            v_problem := helix_ai._table_problem(s.relid, s.key_columns, s.tracked_columns);
+            IF v_problem IS NOT NULL THEN
+                RAISE EXCEPTION 'helix: %.% is registered: %', s.schema_name, s.table_name, v_problem;
             END IF;
             -- Permanent tables only (0.3.0): see register_source.
             IF EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
@@ -278,6 +314,47 @@ BEGIN
             END IF;
         END LOOP;
     END LOOP;
+
+    -- Code helix would run as its owner (0.3.1): a policy, index, view,
+    -- cast, ... anywhere helix's reads of a registered table reach (see
+    -- _code_problems). Checked after every guarded command, since the
+    -- object changed may be far from the table; refused if this command
+    -- touched it, else (it came some other way, which helix's reads refuse
+    -- too: _check_reads) a WARNING. Named only to a superuser or a member of
+    -- the table's tenant.
+    SELECT array_agg(rel.oid) INTO v_relids
+    FROM helix_ai.source src
+    JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+    JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name AND rel.relkind IN ('r', 'p');
+    -- A command that only made functions nothing uses yet (CREATE
+    -- EXTENSION makes many) cannot have: skip the walk.
+    IF v_relids IS NOT NULL AND EXISTS (
+           SELECT 1 FROM pg_catalog.pg_event_trigger_ddl_commands() d
+           WHERE d.classid <> 'pg_catalog.pg_proc'::regclass
+              OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend dep
+                         WHERE dep.refclassid = 'pg_catalog.pg_proc'::regclass AND dep.refobjid = d.objid))
+       AND helix_ai._code_problem(v_relids) IS NOT NULL THEN
+        SELECT array_agg(d.objid) INTO v_cmd FROM pg_catalog.pg_event_trigger_ddl_commands() d;
+        FOR s IN
+            SELECT src.id, src.tenant, rel.oid AS relid
+            FROM helix_ai.source src
+            JOIN pg_catalog.pg_namespace n ON n.nspname = src.schema_name
+            JOIN pg_catalog.pg_class rel ON rel.relnamespace = n.oid AND rel.relname = src.table_name AND rel.relkind IN ('r', 'p')
+            ORDER BY src.id
+        LOOP
+            FOR cp IN SELECT * FROM helix_ai._code_problems(ARRAY[s.relid]) LOOP
+                v_problem := CASE WHEN (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = helix_ai._caller())
+                                       OR helix_ai._is_member(s.tenant)
+                                  THEN format('%s is registered: %s', s.relid::regclass, cp.problem)
+                                  ELSE 'a table registered by another tenant has code that is not trusted (check_install() names it)' END;
+                IF cp.touches && v_cmd THEN
+                    RAISE EXCEPTION 'helix: % (helix would run it as its owner, which acts for every tenant)', v_problem
+                        USING HINT = 'Only functions owned by a superuser or by helix_ai''s owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).';
+                END IF;
+                RAISE WARNING 'helix: % (helix reads none of its rows until that is fixed)', v_problem;
+            END LOOP;
+        END LOOP;
+    END IF;
 END;
 $$;
 
