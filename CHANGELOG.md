@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-17)
 
 This release answers an outside review of 0.2.0. Its points, and what this release did with each:
 
