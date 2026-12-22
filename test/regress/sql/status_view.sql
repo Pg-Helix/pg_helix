@@ -19,3 +19,7 @@ ORDER BY doc_id;
 
 -- Same thing read through the enriched view's ai_status column.
 SELECT id, ai_status FROM public.docs_ai ORDER BY id;
+
+-- ai_ready_value (0.4.0): ai_value only while ai_status is 'ready', so a
+-- stale value is never read as current.
+SELECT id, ai_status, ai_value, ai_ready_value FROM public.docs_ai ORDER BY id;

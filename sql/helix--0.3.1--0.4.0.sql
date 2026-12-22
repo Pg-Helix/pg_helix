@@ -592,7 +592,8 @@ $$;
 
 -- _create_enriched_view builds <schema>.<table>_ai: every column of the
 -- registered table, plus ai_value/ai_status/ai_generated_at from the one
--- sidecar row matching this registration's source_id and row key. A plain
+-- sidecar row matching this registration's source_id and row key, and
+-- ai_ready_value (0.4.0): ai_value when ai_status is 'ready', else NULL. A plain
 -- SELECT against it only ever reads the stored sidecar value -- it does not
 -- call a model or trigger processing (see RFC-0003; refresh is request_refresh,
 -- added in K3). security_invoker so the view enforces the querying role's own
@@ -623,7 +624,8 @@ BEGIN
     -- still use derived_value_key_text_idx (0.2.0).
     EXECUTE format(
         'CREATE VIEW %I.%I WITH (security_invoker = true) AS
-         SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
+         SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at,
+                CASE WHEN dv.status = ''ready'' THEN dv.value END AS ai_ready_value
          FROM %I.%I AS src
          CROSS JOIN LATERAL (SELECT (%s)::text AS key OFFSET 0) AS k
          LEFT JOIN helix_ai.derived_value dv
@@ -806,11 +808,11 @@ BEGIN
             RAISE EXCEPTION 'helix: the name of %.% is longer than 60 bytes, so its view %_ai would be cut short', p_schema, p_table, p_table;
         END IF;
         SELECT a.attname INTO v_col FROM pg_catalog.pg_attribute a
-        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname IN ('ai_value', 'ai_status', 'ai_generated_at')
+        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname IN ('ai_value', 'ai_status', 'ai_generated_at', 'ai_ready_value')
         ORDER BY a.attnum LIMIT 1;
         IF v_col IS NOT NULL THEN
             RAISE EXCEPTION 'helix: %.% has a column named %, which its view %_ai adds', p_schema, p_table, v_col, p_table
-                USING HINT = 'The view adds ai_value, ai_status and ai_generated_at; rename that column first.';
+                USING HINT = 'The view adds ai_value, ai_status, ai_generated_at and ai_ready_value; rename that column first.';
         END IF;
     END IF;
 
@@ -3094,3 +3096,49 @@ REVOKE ALL ON FUNCTION helix_ai.unregister_source(bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.unregister_source(bigint) TO PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._lock_writes(regclass, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._capture_root(regclass) FROM PUBLIC;
+
+-- <table>_ai gains ai_ready_value: ai_value when ai_status is 'ready', else
+-- NULL. Each view keeps its definition (its columns were fixed when it was
+-- made, so the table may have others now), with the column added at the
+-- end. Views are not extension members, and an extension script may not
+-- CREATE OR REPLACE a non-member: each joins the extension just long
+-- enough to be replaced (as in 0.2.0).
+DO $$
+DECLARE
+    v_view regclass;
+    v_def  text;
+    v_new  text;
+    v_opts text;
+    v_path text := current_setting('search_path');
+BEGIN
+    -- Definitions read with qualified names.
+    PERFORM set_config('search_path', 'pg_catalog, pg_temp', true);
+    FOR v_view, v_opts IN
+        SELECT c.oid::regclass, array_to_string(c.reloptions, ', ')
+        FROM pg_catalog.pg_class c
+        WHERE c.relkind = 'v' AND helix_ai._view_source(c.oid) IS NOT NULL
+        ORDER BY c.oid
+    LOOP
+        IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_view AND a.attname = 'ai_ready_value' AND NOT a.attisdropped) THEN
+            RAISE WARNING 'helix upgrade: % already has a column ai_ready_value (its table''s): left as it is', v_view;
+            CONTINUE;
+        END IF;
+        v_def := rtrim(pg_catalog.pg_get_viewdef(v_view), E'; \n');
+        v_new := regexp_replace(v_def, '(dv\.generated_at AS ai_generated_at)',
+                                '\1, CASE WHEN dv.status = ''ready''::helix_ai.pseudo_column_status THEN dv.value ELSE NULL::jsonb END AS ai_ready_value');
+        IF v_new = v_def THEN
+            RAISE WARNING 'helix upgrade: % is not as helix made it: left without ai_ready_value', v_view;
+            CONTINUE;
+        END IF;
+        BEGIN
+            EXECUTE format('ALTER EXTENSION helix ADD VIEW %s', v_view);
+            EXECUTE format('CREATE OR REPLACE VIEW %s %s AS %s', v_view,
+                           CASE WHEN v_opts IS NOT NULL THEN format('WITH (%s)', v_opts) ELSE '' END, v_new);
+            EXECUTE format('ALTER EXTENSION helix DROP VIEW %s', v_view);
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION 'helix upgrade: could not add ai_ready_value to %: %', v_view, SQLERRM;
+        END;
+    END LOOP;
+    PERFORM set_config('search_path', v_path, true);
+END;
+$$;

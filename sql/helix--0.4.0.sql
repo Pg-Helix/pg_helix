@@ -829,7 +829,8 @@ REVOKE ALL ON FUNCTION helix_ai._source_key_expr(oid, name[], name) FROM PUBLIC;
 
 -- _create_enriched_view builds <schema>.<table>_ai: every column of the
 -- registered table, plus ai_value/ai_status/ai_generated_at from the one
--- sidecar row matching this registration's source_id and row key. A plain
+-- sidecar row matching this registration's source_id and row key, and
+-- ai_ready_value (0.4.0): ai_value when ai_status is 'ready', else NULL. A plain
 -- SELECT against it only ever reads the stored sidecar value -- it does not
 -- call a model or trigger processing (see RFC-0003; refresh is request_refresh,
 -- added in K3). security_invoker so the view enforces the querying role's own
@@ -860,7 +861,8 @@ BEGIN
     -- still use derived_value_key_text_idx (0.2.0).
     EXECUTE format(
         'CREATE VIEW %I.%I WITH (security_invoker = true) AS
-         SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at
+         SELECT src.*, dv.value AS ai_value, dv.status AS ai_status, dv.generated_at AS ai_generated_at,
+                CASE WHEN dv.status = ''ready'' THEN dv.value END AS ai_ready_value
          FROM %I.%I AS src
          CROSS JOIN LATERAL (SELECT (%s)::text AS key OFFSET 0) AS k
          LEFT JOIN helix_ai.derived_value dv
@@ -1044,11 +1046,11 @@ BEGIN
             RAISE EXCEPTION 'helix: the name of %.% is longer than 60 bytes, so its view %_ai would be cut short', p_schema, p_table, p_table;
         END IF;
         SELECT a.attname INTO v_col FROM pg_catalog.pg_attribute a
-        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname IN ('ai_value', 'ai_status', 'ai_generated_at')
+        WHERE a.attrelid = v_relid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname IN ('ai_value', 'ai_status', 'ai_generated_at', 'ai_ready_value')
         ORDER BY a.attnum LIMIT 1;
         IF v_col IS NOT NULL THEN
             RAISE EXCEPTION 'helix: %.% has a column named %, which its view %_ai adds', p_schema, p_table, v_col, p_table
-                USING HINT = 'The view adds ai_value, ai_status and ai_generated_at; rename that column first.';
+                USING HINT = 'The view adds ai_value, ai_status, ai_generated_at and ai_ready_value; rename that column first.';
         END IF;
     END IF;
 

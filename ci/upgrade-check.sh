@@ -198,3 +198,34 @@ $PSQL -d helix_up_inherit -c "DROP TABLE public.r_child" -c "ALTER EXTENSION hel
     || { echo "upgrade inherit check FAILED: the upgrade did not go through once the table was fixed"; exit 1; }
 dropdb helix_up_inherit
 echo "upgrade refusal ok: a table capture cannot follow stops 0.3.0 -> $to, until it is fixed"
+
+# 0.4.0: <table>_ai gains ai_ready_value at the end, its definition kept as
+# it was made: here a table that got a column after registration (allowed
+# with tracked columns), so the view does not show it. Its grants and
+# security_invoker stay, it is not left an extension member, and its
+# definition is what a registration made now gets.
+dropdb --if-exists helix_up_view
+createdb helix_up_view
+$PSQL -d helix_up_view -c "CREATE EXTENSION helix VERSION '0.3.1'" -f sql/helix_post_install_ownership.sql \
+    -c "INSERT INTO helix_ai.tenant_member VALUES ('t', NULL)" -c "INSERT INTO helix_ai.worker_grant VALUES (NULL, NULL, NULL)" \
+    -c "CREATE TABLE public.r (id int PRIMARY KEY, body text)" -c "GRANT CREATE ON SCHEMA public TO helix_owner" \
+    -c "GRANT SELECT, TRIGGER ON public.r TO helix_owner" -c "SET helix.tenant = 't'" \
+    -c "SELECT helix_ai.register_source('public', 'r', 'm', 'rev1', 'p1', p_columns => '{body}')" \
+    -c "ALTER TABLE public.r ADD COLUMN extra int" -c "INSERT INTO public.r VALUES (1, 'a', 0)" \
+    -c "SELECT helix_ai.publish_result(j.job_id, j.lease_epoch, j.source_digest, j.target_model, j.pipeline_version, '\"v\"') FROM helix_ai.claim_job('m:rev1') AS j" \
+    -c "INSERT INTO public.r VALUES (2, 'b', 0)" -c "REVOKE SELECT ON public.r_ai FROM PUBLIC" -c "GRANT SELECT ON public.r_ai TO helix_worker" > /dev/null
+acl_before=$($PSQL -d helix_up_view -XAtc "SELECT relacl::text FROM pg_class WHERE oid = 'public.r_ai'::regclass")
+$PSQL -d helix_up_view -c "ALTER EXTENSION helix UPDATE TO '$to'" -f sql/helix_post_install_ownership.sql > /dev/null
+view=$($PSQL -d helix_up_view -XAt -c "SET helix.tenant = 't'" \
+    -c "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'public.r_ai'::regclass AND attnum > 0" \
+    -c "SELECT string_agg(format('%s:%s:%s', id, ai_status, coalesce(ai_ready_value::text, '-')), ' ' ORDER BY id) FROM public.r_ai" \
+    -c "SELECT relacl::text = '$acl_before' AND reloptions = '{security_invoker=true}' FROM pg_class WHERE oid = 'public.r_ai'::regclass" \
+    -c "SELECT count(*) FROM pg_depend WHERE objid = 'public.r_ai'::regclass AND deptype = 'e'" \
+    -c "CREATE TABLE public.r2 (id int PRIMARY KEY, body text)" -c "GRANT SELECT, TRIGGER ON public.r2 TO helix_owner" \
+    -c "SELECT helix_ai.register_source('public', 'r2', 'm', 'rev2', 'p1', p_columns => '{body}') IS NOT NULL" \
+    -c "SELECT regexp_replace(pg_get_viewdef('public.r_ai'::regclass), '''\d+''', 'N') = regexp_replace(replace(pg_get_viewdef('public.r2_ai'::regclass), '(r2 src', '(r src'), '''\d+''', 'N')" \
+    | grep -v '^SET$' | tr '\n' ' ')
+dropdb helix_up_view
+[ "$view" = "id,body,ai_value,ai_status,ai_generated_at,ai_ready_value 1:ready:\"v\" 2:pending:- t 0 t t " ] \
+    || { echo "upgrade view check FAILED: '$view'"; exit 1; }
+echo "upgrade view ok: <table>_ai gains ai_ready_value through 0.3.1 -> $to, as it was made"
