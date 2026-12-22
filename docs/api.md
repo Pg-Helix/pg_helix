@@ -22,7 +22,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 
 Views:
 
-- `<schema>.<table>_ai`: the table plus `ai_value`, `ai_status` and `ai_generated_at`.
+- `<schema>.<table>_ai`: the table plus `ai_value`, `ai_status`, `ai_generated_at` and `ai_ready_value` (0.4.0: `ai_value` while `ai_status` is `ready`, else NULL). Its columns are fixed when it is made: a column added to the table later is not in it.
 - `helix_ai.status`.
 
 ## Registering a table

@@ -331,7 +331,7 @@ SELECT helix_ai.register_source('public', 'k18_reg', 'k18-model', 'rev1', 'pipel
 CREATE TABLE public.k18_named (id int PRIMARY KEY, ai_status text);
 SELECT helix_ai.register_source('public', 'k18_named', 'k18-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k18_named has a column named ai_status, which its view k18_named_ai adds
-HINT:  The view adds ai_value, ai_status and ai_generated_at; rename that column first.
+HINT:  The view adds ai_value, ai_status, ai_generated_at and ai_ready_value; rename that column first.
 CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 142 at RAISE
 CREATE TABLE public.k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x (id int PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x', 'k18-model', 'rev1', 'pipeline-v1');
