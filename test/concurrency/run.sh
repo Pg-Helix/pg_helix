@@ -121,6 +121,12 @@ cc_run_scenario \
     || fail=1
 
 cc_run_scenario \
+    "register_source (a second registration) vs a concurrent uncommitted write: it waits, and backfill queues the new content" \
+    "helix_cc_sr_$RUN_ID" \
+    setup_second_registration.sql session_sr_writer.sql session_sr_register.sql check_second_registration.sql \
+    || fail=1
+
+cc_run_scenario \
     "unregister_source vs a transaction that read <table>_ai and then writes the table: no deadlock" \
     "helix_cc_ur_$RUN_ID" \
     setup_unregister_vs_reader.sql session_ur_app.sql session_ur_unregister.sql check_unregister_vs_reader.sql \

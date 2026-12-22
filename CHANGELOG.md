@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A second registration of a table (another model or revision) did not wait for writes in flight: a write whose trigger had already read the registrations was captured for the others only, and committed after `backfill` read the row, so the new registration's value was for the old content. `register_source` now always waits for writes in flight and holds off new ones until it commits. (concurrency "register_source ... vs a concurrent uncommitted write")
+- A second registration of a table (another model or revision) did not wait for writes in flight: a write whose trigger had already read the registrations was captured for the others only, and committed after `backfill` read the row, so the new registration's value was for the old content. `register_source` now always waits for writes in flight and holds off new ones until it commits. (concurrency "register_source (a second registration) vs a concurrent uncommitted write", and "register_source (triggers left by unregister_source) vs ...")
 
 ## 0.3.1 (2026-12-17)
 
