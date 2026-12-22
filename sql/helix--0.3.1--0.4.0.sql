@@ -3114,9 +3114,12 @@ BEGIN
     -- Definitions read with qualified names.
     PERFORM set_config('search_path', 'pg_catalog, pg_temp', true);
     FOR v_view, v_opts IN
+        -- Only each registration's own <schema>.<table>_ai, showing it.
         SELECT c.oid::regclass, array_to_string(c.reloptions, ', ')
-        FROM pg_catalog.pg_class c
-        WHERE c.relkind = 'v' AND helix_ai._view_source(c.oid) IS NOT NULL
+        FROM helix_ai.source s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = (s.table_name || '_ai')::name
+        WHERE helix_ai._view_source(c.oid) = s.id
         ORDER BY c.oid
     LOOP
         IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_view AND a.attname = 'ai_ready_value' AND NOT a.attisdropped) THEN
