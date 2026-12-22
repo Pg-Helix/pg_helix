@@ -126,6 +126,16 @@ AS $$
     FROM tables t, (VALUES ('helix_ai_capture'), ('helix_ai_no_truncate')) AS g(name)
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid = t.relid AND x.tgname = g.name)
     UNION ALL
+    -- 0.4.0: triggers left on a table whose registrations were removed:
+    -- they do nothing, at a cost per write.
+    SELECT format('table %s has helix''s triggers but no registration: they do nothing; its owner can drop them (DROP TRIGGER helix_ai_capture ON %s, and helix_ai_no_truncate on it and its partitions)', c.oid::regclass, c.oid::regclass)
+    FROM pg_catalog.pg_trigger x
+    JOIN pg_catalog.pg_class c ON c.oid = x.tgrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE x.tgname = 'helix_ai_capture' AND x.tgparentid = 0 AND x.tgfoid = 'helix_ai._capture_change()'::regprocedure
+      AND x.tgnargs > 0
+      AND NOT EXISTS (SELECT 1 FROM helix_ai.source s WHERE s.schema_name = n.nspname AND s.table_name = c.relname)
+    UNION ALL
     SELECT format('trigger %s on %s (source %s) %s', x.tgname, t.relid::regclass, t.id, helix_ai._trigger_problem(x))
     FROM tables t JOIN pg_catalog.pg_trigger x ON x.tgrelid = t.relid AND x.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
     WHERE helix_ai._trigger_problem(x) IS NOT NULL

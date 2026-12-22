@@ -185,18 +185,28 @@ While a table is registered, event triggers check each `ALTER TABLE`, `CREATE TA
 | Create, attach, detach or drop a partition | allowed (see [Partitioned tables](#partitioned-tables)) |
 | Drop the table | allowed: its registrations, values and jobs are removed |
 
-A registration's covered columns cannot be changed in place. To change them (for example, to register a whole-row table with `p_columns` so that columns can be added), the extension owner or a superuser replaces the registration in one transaction, so that no write meets the table unregistered:
+A registration's covered columns cannot be changed in place. To change them (for example, to register a whole-row table with `p_columns` so that columns can be added), replace the registration in one transaction, so that no write meets the table unregistered:
 
 ```sql
 BEGIN;
-DROP VIEW public.notes_ai;
-DELETE FROM helix_ai.source WHERE id = 7;  -- its values and jobs go with it
 SET LOCAL helix.tenant = 'acme';
+SELECT helix_ai.unregister_source(7);  -- its values and jobs go with it
 SELECT helix_ai.register_source('public', 'notes', 'embed', 'rev1', 'pipeline-v1', 3, p_columns => '{body}');
 COMMIT;
 ```
 
-Then queue the table's rows again with `backfill`. (`unregister_source` is planned.)
+Then queue the table's rows again with `backfill`.
+
+## Removing a registration
+
+`unregister_source(source_id)` (0.4.0) removes a registration with its values and jobs. The caller needs what `register_source` needs: membership of the tenant and `TRIGGER` on the table. It runs in `READ COMMITTED` only (the default). Like `register_source`, it waits for writes to the table in flight, and holds off new ones until its transaction ends. It also waits for readers of the `<table>_ai` it drops; it waits for each lock only briefly and tries again, so a transaction that holds one of them and wants the other does not deadlock with it. Both do this by replacing helix's capture trigger by itself. That would reset an `ENABLE ALWAYS` the table's owner set on it (to capture changes a logical replication subscriber applies), so it is refused then: the table's owner runs, in one transaction, `ALTER TABLE ... ENABLE TRIGGER helix_ai_capture`, the helix call, and `ALTER TABLE ... ENABLE ALWAYS TRIGGER helix_ai_capture`. A partitioned table cannot be unregistered while one of its partitions is registered on its own (possible since 0.1.0): unregister the partition first. If `<table>_ai` shows this registration's values, the view goes too; while the table has other registrations, that one cannot be removed (readers would silently see another registration's values): remove the others first.
+
+When no registration of the table is left, helix's triggers stay on it, because only the table's owner may drop them. `unregister_source` marks the capture trigger (`_capture_change('unregistered')`): it then does nothing (a write is not refused or captured, and `TRUNCATE` goes through), and `register_source` replaces it with an unmarked one. `check_install()` lists such tables; to save their small cost on each write, the table's owner drops them:
+
+```sql
+DROP TRIGGER helix_ai_capture ON public.notes;
+DROP TRIGGER helix_ai_no_truncate ON public.notes;  -- and on each partition
+```
 
 After a dump and restore, run the post-install ownership script, as the restore steps say: it also stores again what each registration covers.
 

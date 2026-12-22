@@ -19,7 +19,7 @@ $PSQL -d helix_fresh -c "CREATE EXTENSION helix" -f sql/helix_post_install_owner
 $PSQL -d helix_fresh -f ci/catalog.sql > "$out/fresh.txt"
 dropdb helix_fresh
 
-for from in 0.1.0 0.2.0 0.3.0; do
+for from in 0.1.0 0.2.0 0.3.0 0.3.1; do
     [ "$from" = "$to" ] && continue
     dropdb --if-exists "helix_up_$from"
     createdb "helix_up_$from"

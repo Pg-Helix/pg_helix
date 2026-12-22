@@ -1,0 +1,250 @@
+-- unregister_source (0.4.0): remove a registration, its values and jobs,
+-- and <table>_ai if it shows this registration's values.
+INSERT INTO helix_ai.tenant_member (tenant, member) VALUES ('k19', NULL);
+SET helix.tenant = 'k19';
+CREATE TABLE public.k19_docs (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev1', 'pipeline-v1') AS k19_first \gset
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev2', 'pipeline-v1') AS k19_second \gset
+INSERT INTO public.k19_docs VALUES (1, 'a'), (2, 'b');
+-- Refusals name source ids, which depend on earlier tests: shown as <id>.
+CREATE FUNCTION pg_temp.k19_try(p_id bigint) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM helix_ai.unregister_source(p_id);
+    RETURN 'unregistered';
+EXCEPTION WHEN OTHERS THEN
+    RETURN regexp_replace(SQLERRM, '(source |\(|, )\d+', '\1<id>', 'g');
+END $$;
+-- The registration <table>_ai shows cannot go while another remains:
+-- readers would silently see the other one's values.
+SELECT pg_temp.k19_try(:k19_first);
+                                                 k19_try                                                 
+---------------------------------------------------------------------------------------------------------
+ helix: public.k19_docs_ai shows the values of source <id>, and the table has other registrations (<id>)
+(1 row)
+
+-- The other one can; its values and jobs go with it, the view stays.
+SELECT helix_ai.unregister_source(:k19_second);
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+SELECT count(*) AS values_of_second FROM helix_ai.derived_value WHERE source_id = :k19_second;
+ values_of_second 
+------------------
+                0
+(1 row)
+
+SELECT count(*) AS jobs_of_second FROM helix_ai.job WHERE source_id = :k19_second;
+ jobs_of_second 
+----------------
+              0
+(1 row)
+
+SELECT id, ai_status FROM public.k19_docs_ai ORDER BY id;
+ id | ai_status 
+----+-----------
+  1 | pending
+  2 | pending
+(2 rows)
+
+-- Not one of this tenant's, or not one at all.
+SELECT pg_temp.k19_try(999999);
+              k19_try              
+-----------------------------------
+ helix: source <id> not registered
+(1 row)
+
+RESET helix.tenant;
+SELECT helix_ai.unregister_source(:k19_first);
+ERROR:  helix: helix.tenant is not set for this session; unregister_source needs a tenant context
+CONTEXT:  PL/pgSQL function unregister_source(bigint) line 15 at RAISE
+SET helix.tenant = 'k19';
+-- A caller who could not add the trigger cannot remove the registration.
+CREATE ROLE k19_reader NOLOGIN;
+GRANT USAGE ON SCHEMA helix_ai TO k19_reader;
+GRANT SELECT ON public.k19_docs TO k19_reader;
+SET ROLE k19_reader;
+SELECT helix_ai.unregister_source(:k19_first);
+ERROR:  helix: insufficient privilege on public.k19_docs to unregister it (TRIGGER privilege required)
+CONTEXT:  PL/pgSQL function unregister_source(bigint) line 40 at RAISE
+RESET ROLE;
+-- The last one: the view goes. helix_owner cannot drop the table's
+-- triggers (only its owner can): they stay, and do nothing.
+SELECT helix_ai.unregister_source(:k19_first);
+NOTICE:  helix: public.k19_docs has no registration left; its helix triggers now do nothing
+HINT:  Its owner can drop them: DROP TRIGGER helix_ai_capture ON public.k19_docs; and helix_ai_no_truncate on it and each partition.
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+SELECT to_regclass('public.k19_docs_ai') AS view_left;
+ view_left 
+-----------
+ 
+(1 row)
+
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.k19_docs'::regclass AND NOT tgisinternal ORDER BY 1;
+        tgname        
+----------------------
+ helix_ai_capture
+ helix_ai_no_truncate
+(2 rows)
+
+INSERT INTO public.k19_docs VALUES (3, 'c');
+UPDATE public.k19_docs SET body = 'z';
+DELETE FROM public.k19_docs WHERE id = 1;
+RESET helix.tenant;
+INSERT INTO public.k19_docs VALUES (4, 'd');
+TRUNCATE public.k19_docs;
+SET helix.tenant = 'k19';
+SELECT count(*) AS values_left FROM helix_ai.derived_value WHERE source_id IN (:k19_first, :k19_second);
+ values_left 
+-------------
+           0
+(1 row)
+
+-- Schema changes are no concern of helix's any more.
+ALTER TABLE public.k19_docs ADD COLUMN extra int;
+ALTER TABLE public.k19_docs RENAME TO k19_docs_renamed;
+ALTER TABLE public.k19_docs_renamed RENAME TO k19_docs;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19%';
+                                                                                                    problem                                                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ table public.k19_docs has helix's triggers but no registration: they do nothing; its owner can drop them (DROP TRIGGER helix_ai_capture ON public.k19_docs, and helix_ai_no_truncate on it and its partitions)
+ tenant 'k19' admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row
+(2 rows)
+
+-- Registering again uses the triggers left behind.
+INSERT INTO public.k19_docs VALUES (1, 'a');
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev1', 'pipeline-v1', p_columns => '{body}') AS k19_again \gset
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.k19_docs'::regclass AND NOT tgisinternal ORDER BY 1;
+        tgname        
+----------------------
+ helix_ai_capture
+ helix_ai_no_truncate
+(2 rows)
+
+SELECT helix_ai.backfill(:k19_again);
+ backfill 
+----------
+        1
+(1 row)
+
+INSERT INTO public.k19_docs VALUES (2, 'b');
+SELECT id, ai_status FROM public.k19_docs_ai ORDER BY id;
+ id | ai_status 
+----+-----------
+  1 | pending
+  2 | pending
+(2 rows)
+
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19%';
+                                                              problem                                                              
+-----------------------------------------------------------------------------------------------------------------------------------
+ tenant 'k19' admits every role (a helix_ai.tenant_member row with no member): add the roles that act for it, then delete that row
+(1 row)
+
+-- Replacing a registration (here: to cover the whole row) in one
+-- transaction, so no write meets the table unregistered.
+BEGIN;
+SELECT helix_ai.unregister_source(:k19_again);
+NOTICE:  helix: public.k19_docs has no registration left; its helix triggers now do nothing
+HINT:  Its owner can drop them: DROP TRIGGER helix_ai_capture ON public.k19_docs; and helix_ai_no_truncate on it and each partition.
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev1', 'pipeline-v1') IS NOT NULL AS replaced;
+ replaced 
+----------
+ t
+(1 row)
+
+COMMIT;
+SELECT helix_ai.backfill(s.id) FROM helix_ai.source s WHERE s.table_name = 'k19_docs';
+ backfill 
+----------
+        2
+(1 row)
+
+SELECT id, ai_status FROM public.k19_docs_ai ORDER BY id;
+ id | ai_status 
+----+-----------
+  1 | pending
+  2 | pending
+(2 rows)
+
+-- While registered, its trigger cannot be marked as unregistered by hand.
+CREATE OR REPLACE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON public.k19_docs
+    FOR EACH ROW EXECUTE FUNCTION helix_ai._capture_change('unregistered');
+ERROR:  helix: trigger helix_ai_capture on public.k19_docs is marked unregistered: helix's triggers must stay as helix made them while a table is registered
+CONTEXT:  PL/pgSQL function _guard_ddl() line 68 at RAISE
+-- A new registration replaces the trigger (to wait for writes in flight),
+-- which would reset ENABLE ALWAYS (only the table's owner can set it):
+-- refused. A repeat call changes nothing, so it goes through. The table's
+-- owner does it in one transaction.
+ALTER TABLE public.k19_docs ENABLE ALWAYS TRIGGER helix_ai_capture;
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev1', 'pipeline-v1') IS NOT NULL AS repeated;
+ repeated 
+----------
+ t
+(1 row)
+
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev9', 'pipeline-v1');
+ERROR:  helix: helix_ai_capture on public.k19_docs is ENABLE ALWAYS, which replacing it (to wait for writes in flight) would reset
+HINT:  As the table's owner, in one transaction: ALTER TABLE public.k19_docs ENABLE TRIGGER helix_ai_capture; the helix call; ALTER TABLE public.k19_docs ENABLE ALWAYS TRIGGER helix_ai_capture;
+CONTEXT:  PL/pgSQL function _lock_writes(regclass,boolean) line 11 at RAISE
+SQL statement "SELECT helix_ai._lock_writes(v_relid, false)"
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 216 at PERFORM
+BEGIN;
+ALTER TABLE public.k19_docs ENABLE TRIGGER helix_ai_capture;
+SELECT helix_ai.register_source('public', 'k19_docs', 'k19-model', 'rev9', 'pipeline-v1') AS k19_rev9 \gset
+ALTER TABLE public.k19_docs ENABLE ALWAYS TRIGGER helix_ai_capture;
+COMMIT;
+SELECT tgenabled FROM pg_trigger WHERE tgrelid = 'public.k19_docs'::regclass AND tgname = 'helix_ai_capture';
+ tgenabled 
+-----------
+ A
+(1 row)
+
+ALTER TABLE public.k19_docs ENABLE TRIGGER helix_ai_capture;
+SELECT helix_ai.unregister_source(:k19_rev9);
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+-- A partitioned table: helix forgets its partitions; a partition created
+-- afterwards is no concern.
+CREATE TABLE public.k19_parts (id int PRIMARY KEY, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.k19_parts_1 PARTITION OF public.k19_parts FOR VALUES FROM (0) TO (100);
+SELECT helix_ai.register_source('public', 'k19_parts', 'k19-model', 'rev1', 'pipeline-v1') AS k19_parts_id \gset
+INSERT INTO public.k19_parts VALUES (1, 'x');
+SELECT count(*) AS partitions_known FROM helix_ai.partition WHERE root = 'public.k19_parts'::regclass;
+ partitions_known 
+------------------
+                1
+(1 row)
+
+SELECT helix_ai.unregister_source(:k19_parts_id);
+NOTICE:  helix: public.k19_parts has no registration left; its helix triggers now do nothing
+HINT:  Its owner can drop them: DROP TRIGGER helix_ai_capture ON public.k19_parts; and helix_ai_no_truncate on it and each partition.
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+SELECT count(*) AS partitions_known FROM helix_ai.partition WHERE root = 'public.k19_parts'::regclass;
+ partitions_known 
+------------------
+                0
+(1 row)
+
+CREATE TABLE public.k19_parts_2 PARTITION OF public.k19_parts FOR VALUES FROM (100) TO (200);
+INSERT INTO public.k19_parts VALUES (150, 'y');
+ALTER TABLE public.k19_parts DETACH PARTITION public.k19_parts_1;
+TRUNCATE public.k19_parts_1;
+RESET helix.tenant;

@@ -107,7 +107,7 @@ ERROR:  helix: TRUNCATE on partition public.k4_pt_4 of registered table public.k
 HINT:  Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.
 CONTEXT:  PL/pgSQL function _sync_partitions(regclass) line 41 at RAISE
 SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
-PL/pgSQL function _guard_ddl() line 169 at PERFORM
+PL/pgSQL function _guard_ddl() line 171 at PERFORM
 -- Attached behind the guard's back (as 0.2.0 allowed): register_source
 -- refuses it too.
 ALTER EVENT TRIGGER helix_ai_guard_ddl DISABLE;
@@ -116,9 +116,9 @@ ALTER EVENT TRIGGER helix_ai_guard_ddl ENABLE;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 ERROR:  helix: TRUNCATE on partition public.k4_pt_4 could not be refused: permission denied for table k4_pt_4
 HINT:  Grant helix_owner TRIGGER on the partition and USAGE on its schema, then try again.
-CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 66 at RAISE
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 68 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 195 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 203 at PERFORM
 -- A caller with TRIGGER on the table but not on a partition cannot
 -- register it (0.3.0; 0.2.0 registered it and left the partition unguarded).
 CREATE ROLE k4_part_app;
@@ -133,9 +133,9 @@ GRANT TRIGGER ON public.k4_pt_4 TO helix_owner;
 SET ROLE k4_part_app;
 SELECT helix_ai.register_source('public', 'k4_pt', 'k4-part-model', 'rev1', 'pipeline-v1') = :k4_pt_source_id AS same_source;
 ERROR:  helix: k4_part_app has no TRIGGER privilege on partition public.k4_pt_4, so TRUNCATE on it could not be refused
-CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 60 at RAISE
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 62 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 195 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 203 at PERFORM
 RESET ROLE;
 SELECT c.relname, count(g.tgname) AS truncate_guards
 FROM pg_partition_tree('public.k4_pt') t JOIN pg_class c ON c.oid = t.relid
@@ -155,7 +155,7 @@ GROUP BY c.relname ORDER BY 1;
 RESET helix.tenant;
 INSERT INTO public.k4_pt VALUES (5, 'z');
 ERROR:  helix: write to public.k4_pt with helix.tenant <unset>: change not captured; set helix.tenant to the registering tenant
-CONTEXT:  PL/pgSQL function _capture_change() line 107 at RAISE
+CONTEXT:  PL/pgSQL function _capture_change() line 114 at RAISE
 DROP TABLE public.k4_pt CASCADE;
 NOTICE:  drop cascades to view k4_pt_ai
 DROP OWNED BY k4_part_app;

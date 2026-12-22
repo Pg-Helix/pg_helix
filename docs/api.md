@@ -5,6 +5,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | Function | Returns | Who can call |
 |---|---|---|
 | `register_source(p_schema name, p_table name, p_model_id text, p_model_revision text, p_pipeline_version text, p_dims integer DEFAULT NULL, p_metric text DEFAULT NULL, p_columns name[] DEFAULT NULL)` | `bigint` (source id) | PUBLIC; needs TRIGGER on the table |
+| `unregister_source(p_source_id bigint)` | `void` | PUBLIC; needs TRIGGER on the table |
 | `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
 | `backfill(p_source_id bigint, p_batch integer DEFAULT 1000, p_restart boolean DEFAULT false)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table |
 | `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
@@ -17,7 +18,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | `requeue_waiting(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (values fixed) | owner and superusers (no grant) |
 | `version()` | `text` | PUBLIC |
 
-`register_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
+`register_source`, `unregister_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
 
 Views:
 
@@ -26,7 +27,7 @@ Views:
 
 ## Registering a table
 
-`register_source` installs a capture trigger and a `TRUNCATE` guard on the table and creates the `<table>_ai` view. Each source registration is one model and pipeline on one table. A repeat call with the same arguments returns the same id. `p_target_model` in `claim_job` is `<model_id>:<model_revision>`; `model_id` may not contain `:`, so that name means one model only.
+`register_source` installs a capture trigger and a `TRUNCATE` guard on the table and creates the `<table>_ai` view. It waits for writes to the table in flight, and holds off new ones until its transaction ends (0.4.0: also when the table already has a registration), so a write is either captured for the new registration or committed before `backfill` reads it. Each source registration is one model and pipeline on one table. A repeat call with the same arguments returns the same id. `p_target_model` in `claim_job` is `<model_id>:<model_revision>`; `model_id` may not contain `:`, so that name means one model only.
 
 **Tracked columns.** `p_columns => '{body}'` makes the row's digest cover the key and those columns only. A change to any other column queues no job and leaves a `ready` value `ready`. `get_job_input` then returns only the key and the tracked columns, so a worker never receives the rest of the row, such as a column holding personal data. Without `p_columns` the whole row is used. A repeat call must name the same columns.
 

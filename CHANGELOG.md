@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+### Added
+
+- `helix_ai.unregister_source(source_id)` removes a registration with its values and jobs, and `<table>_ai` if it shows that registration's values. The caller needs the tenant's membership and `TRIGGER` on the table, as for `register_source`. The registration `<table>_ai` shows cannot be removed while the table has others. With none left, helix forgets the table's partitions and marks its capture trigger (only the table's owner may drop it): it does nothing, and a later `register_source` replaces it; `check_install()` lists such tables. Replacing a registration (to change its covered columns) is now `unregister_source` then `register_source` in one transaction, open to the tenant's members rather than only the extension owner. It runs in `READ COMMITTED` only, and waits for writes to the table in flight and readers of the view without deadlocking. (`k19_unregister`, `ci/upgrade-data-after.sql`, concurrency "unregister_source vs a concurrent uncommitted write", "unregister_source vs a transaction that read <table>_ai and then writes the table")
+
+### Fixed
+
+- A second registration of a table (another model or revision) did not wait for writes in flight: a write whose trigger had already read the registrations was captured for the others only, and committed after `backfill` read the row, so the new registration's value was for the old content. `register_source` now always waits for writes in flight and holds off new ones until it commits. (concurrency "register_source ... vs a concurrent uncommitted write")
+
 ## 0.3.1 (2026-12-17)
 
 Fixes from an adversarial review of 0.3.0. Each was reproduced on 0.3.0 first.

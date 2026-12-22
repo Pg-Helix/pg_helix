@@ -249,7 +249,7 @@ HINT:  Add the roles that should (INSERT INTO helix_ai.tenant_member), then DELE
 SELECT helix_ai.version();
  version 
 ---------
- 0.3.1
+ 0.4.0
 (1 row)
 
 SELECT s.table_name, dv.source_key, dv.status, dv.value
@@ -370,6 +370,32 @@ SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1',
  reregistered_part 
 -------------------
  t
+(1 row)
+
+-- 0.4.0: the partitioned table and its partition share one capture
+-- trigger: the partitioned table's registration cannot be removed while
+-- the partition's own remains.
+CREATE TEMP TABLE unreg_parts (outcome text);
+DO $$
+BEGIN
+    PERFORM helix_ai.unregister_source(s.id) FROM helix_ai.source s WHERE s.table_name = 'up_parts';
+    INSERT INTO unreg_parts VALUES ('unregistered');
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO unreg_parts VALUES (SQLERRM);
+END $$;
+SELECT outcome AS unregister_up_parts FROM unreg_parts;
+                                         unregister_up_parts                                         
+-----------------------------------------------------------------------------------------------------
+ helix: partition public.up_parts_1 of public.up_parts is registered on its own: unregister it first
+(1 row)
+
+INSERT INTO public.up_parts_1 VALUES (7, 'after');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_parts_1' AND dv.source_key = '{"id": "7"}';
+ source_key  | status  
+-------------+---------
+ {"id": "7"} | pending
 (1 row)
 
 -- The partition registered on its own keeps working, and its parent cannot
