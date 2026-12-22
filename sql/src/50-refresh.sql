@@ -261,6 +261,12 @@ BEGIN
     IF v_source.id IS NULL THEN
         RAISE EXCEPTION 'helix: source % not registered', p_source_id;
     END IF;
+    -- Registered in this REPEATABLE READ or SERIALIZABLE transaction (0.4.0):
+    -- its snapshot misses writes register_source waited for.
+    IF ',' || coalesce(current_setting('helix.registered_sources', true), '') LIKE '%,' || p_source_id || ',%' THEN
+        RAISE EXCEPTION 'helix: backfill source % after the transaction that registered it commits: this % transaction''s snapshot predates writes register_source waited for', p_source_id, upper(current_setting('transaction_isolation'))
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');

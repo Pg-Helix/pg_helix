@@ -215,12 +215,13 @@ BEGIN
         END IF;
         -- A table with helix's own capture trigger that no registration
         -- finds by its current name was renamed or moved: capture would
-        -- stop. (For ALTER SCHEMA, every such table in the schema.)
+        -- stop. (For ALTER SCHEMA, every such table in the schema.) Not a
+        -- trigger unregister_source marked (0.4.0): it does nothing.
         SELECT rel.oid::regclass INTO v_part
         FROM pg_catalog.pg_class rel
         JOIN pg_catalog.pg_namespace n ON n.oid = rel.relnamespace
         JOIN pg_catalog.pg_trigger t ON t.tgrelid = rel.oid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0
-             AND t.tgfoid = 'helix_ai._capture_change()'::regprocedure
+             AND t.tgfoid = 'helix_ai._capture_change()'::regprocedure AND t.tgnargs = 0
         WHERE CASE WHEN c.object_type = 'schema' THEN rel.relnamespace = c.objid ELSE rel.oid = c.objid END
           AND NOT EXISTS (SELECT 1 FROM helix_ai.source src WHERE src.schema_name = n.nspname AND src.table_name = rel.relname)
         LIMIT 1;
@@ -281,7 +282,7 @@ BEGIN
                 RAISE EXCEPTION 'helix: %.% is registered: the columns its values are computed from must stay as they are (%)',
                     s.schema_name, s.table_name, CASE WHEN s.tracked_columns IS NULL THEN 'the whole row' ELSE 'the key and tracked columns' END
                     USING HINT = CASE WHEN s.tracked_columns IS NULL
-                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
+                                      THEN 'Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction: BEGIN; SELECT helix_ai.unregister_source(<its id>); SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.'
                                       ELSE 'Changing the type or generation expression of a key or tracked column is not supported.' END;
             END IF;
             -- What capture cannot follow (0.3.1): see _table_problem.
@@ -302,6 +303,7 @@ BEGIN
             WHERE t.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
               AND (t.tgrelid = s.relid OR t.tgrelid IN (SELECT relid FROM pg_catalog.pg_partition_tree(s.relid)))
               AND helix_ai._trigger_problem(t) IS NOT NULL
+            ORDER BY t.tgrelid = s.relid DESC, t.tgname, t.tgrelid
             LIMIT 1;
             IF v_problem IS NOT NULL THEN
                 RAISE EXCEPTION 'helix: %.% is registered: trigger %', s.schema_name, s.table_name, v_problem

@@ -108,4 +108,28 @@ cc_run_scenario \
     setup_lease_wait.sql session_lw_holder.sql session_lw_fail.sql check_lease_wait_fail.sql \
     || fail=1
 
+cc_run_scenario \
+    "unregister_source vs a concurrent uncommitted write: it waits, and removes the write's value too" \
+    "helix_cc_uw_$RUN_ID" \
+    setup_unregister_vs_write.sql session_uw_writer.sql session_uw_unregister.sql check_unregister_vs_write.sql \
+    || fail=1
+
+cc_run_scenario \
+    "register_source (triggers left by unregister_source) vs a concurrent uncommitted write: it waits, and backfill queues the new content" \
+    "helix_cc_rw_$RUN_ID" \
+    setup_register_vs_write.sql session_rw_writer.sql session_rw_register.sql check_register_vs_write.sql \
+    || fail=1
+
+cc_run_scenario \
+    "register_source (a second registration) vs a concurrent uncommitted write: it waits, and backfill queues the new content" \
+    "helix_cc_sr_$RUN_ID" \
+    setup_second_registration.sql session_sr_writer.sql session_sr_register.sql check_second_registration.sql \
+    || fail=1
+
+cc_run_scenario \
+    "unregister_source vs a transaction that read <table>_ai and then writes the table: no deadlock" \
+    "helix_cc_ur_$RUN_ID" \
+    setup_unregister_vs_reader.sql session_ur_app.sql session_ur_unregister.sql check_unregister_vs_reader.sql \
+    || fail=1
+
 exit $fail

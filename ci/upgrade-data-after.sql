@@ -42,6 +42,22 @@ FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
 WHERE s.table_name = 'up_parts';
 SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.up_parts_1'::regclass AND NOT tgisinternal ORDER BY 1;
 SELECT helix_ai.register_source('public', 'up_parts_1', 'up-part-model', 'rev1', 'pipeline-v1') IS NOT NULL AS reregistered_part;
+-- 0.4.0: the partitioned table and its partition share one capture
+-- trigger: the partitioned table's registration cannot be removed while
+-- the partition's own remains.
+CREATE TEMP TABLE unreg_parts (outcome text);
+DO $$
+BEGIN
+    PERFORM helix_ai.unregister_source(s.id) FROM helix_ai.source s WHERE s.table_name = 'up_parts';
+    INSERT INTO unreg_parts VALUES ('unregistered');
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO unreg_parts VALUES (SQLERRM);
+END $$;
+SELECT outcome AS unregister_up_parts FROM unreg_parts;
+INSERT INTO public.up_parts_1 VALUES (7, 'after');
+SELECT dv.source_key, dv.status
+FROM helix_ai.derived_value dv JOIN helix_ai.source s ON s.id = dv.source_id
+WHERE s.table_name = 'up_parts_1' AND dv.source_key = '{"id": "7"}';
 
 -- The partition registered on its own keeps working, and its parent cannot
 -- be registered on top of it.

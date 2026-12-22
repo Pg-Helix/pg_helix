@@ -13,9 +13,9 @@ GRANT SELECT, TRIGGER ON public.k17_a TO k17_app;
 SET ROLE k17_app;
 SELECT helix_ai.register_source('public', 'k17_a', 'k17-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: k17_app has no TRIGGER privilege on partition public.k17_a_1, so TRUNCATE on it could not be refused
-CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 60 at RAISE
+CONTEXT:  PL/pgSQL function _ensure_capture_trigger(name,name) line 62 at RAISE
 SQL statement "SELECT helix_ai._ensure_capture_trigger(p_schema, p_table)"
-PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 195 at PERFORM
+PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 203 at PERFORM
 RESET ROLE;
 SELECT count(*) AS registrations FROM helix_ai.source WHERE table_name = 'k17_a';
  registrations 
@@ -38,7 +38,7 @@ ERROR:  helix: TRUNCATE on partition public.k17_b_1 of registered table public.k
 HINT:  Grant helix_owner TRIGGER on the partition (and USAGE on its schema), then create or attach it again.
 CONTEXT:  PL/pgSQL function _sync_partitions(regclass) line 41 at RAISE
 SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
-PL/pgSQL function _guard_ddl() line 169 at PERFORM
+PL/pgSQL function _guard_ddl() line 171 at PERFORM
 SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'public.k17_b'::regclass;
  partitions 
 ------------
@@ -59,7 +59,7 @@ HINT:  helix cannot tell whether a row-level security policy shows it every row.
 CONTEXT:  PL/pgSQL function _reconcile(bigint) line 24 at RAISE
 PL/pgSQL function _sync_partitions(regclass) line 20 at assignment
 SQL statement "SELECT helix_ai._sync_partitions(s.relid::regclass)"
-PL/pgSQL function _guard_ddl() line 169 at PERFORM
+PL/pgSQL function _guard_ddl() line 171 at PERFORM
 SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'public.k17_c'::regclass;
  partitions 
 ------------

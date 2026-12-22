@@ -150,6 +150,12 @@ DECLARE
     v_digest     text;
     v_generation bigint;
 BEGIN
+    -- Left on a table whose registrations were all removed (0.4.0:
+    -- unregister_source marks it so; the mark is in the trigger itself, so
+    -- every writer sees it as it is now, whatever its snapshot).
+    IF TG_NARGS > 0 AND TG_ARGV[0] = 'unregistered' THEN
+        RETURN COALESCE(NEW, OLD);
+    END IF;
     -- The writer must be a member of the tenant it set (0.2.0).
     -- ponytail: one membership lookup per row; a per-transaction cache
     -- would have to live somewhere the writer cannot set.
@@ -236,9 +242,10 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- This trigger exists only on registered tables, so seeing no
-    -- registration means row-level security hid it: helix.tenant is unset
-    -- or names another tenant. Fail the write rather than lose the change.
+    -- This trigger (unmarked) exists only on registered tables, so seeing no
+    -- registration means row-level security hid it (helix.tenant is unset
+    -- or names another tenant), or this transaction's snapshot predates the
+    -- registration. Fail the write rather than lose the change.
     IF NOT FOUND THEN
         -- Name the table written to, not the partition the row landed in.
         SELECT n.nspname, c.relname INTO v_schema, v_table
@@ -294,6 +301,7 @@ AS $$
                                        ELSE 'helix_ai._reject_truncate()'::regprocedure END
             THEN 'calls another function'
         WHEN t.tgenabled NOT IN ('O', 'A') THEN 'is disabled'
+        WHEN t.tgname = 'helix_ai_capture' AND t.tgnargs > 0 THEN 'is marked unregistered'
         WHEN t.tgtype <> CASE t.tgname WHEN 'helix_ai_capture' THEN 29 ELSE 34 END
              OR t.tgqual IS NOT NULL OR cardinality(t.tgattr::int2[]) > 0
             THEN 'does not fire on every change'
@@ -322,6 +330,8 @@ BEGIN
       AND t.tgrelid IN (SELECT format('%I.%I', p_schema, p_table)::regclass
                         UNION SELECT relid FROM pg_catalog.pg_partition_tree(format('%I.%I', p_schema, p_table)::regclass))
       AND helix_ai._trigger_problem(t) IS NOT NULL
+      -- register_source replaces a trigger unregister_source marked.
+      AND helix_ai._trigger_problem(t) <> 'is marked unregistered'
     ORDER BY 1
     LIMIT 1;
     IF v_problem IS NOT NULL THEN
@@ -380,3 +390,59 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION helix_ai._ensure_capture_trigger(name, name) FROM PUBLIC;
+
+-- _capture_root (0.4.0): the table whose helix_ai_capture trigger fires for
+-- p_relid: p_relid, or the partitioned table its trigger is cloned from (a
+-- partition registered on its own in 0.1.0).
+CREATE OR REPLACE FUNCTION helix_ai._capture_root(p_relid regclass)
+RETURNS regclass
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(
+        (SELECT a.relid::regclass FROM pg_catalog.pg_partition_ancestors(p_relid) a
+         JOIN pg_catalog.pg_trigger t ON t.tgrelid = a.relid AND t.tgname = 'helix_ai_capture' AND t.tgparentid = 0
+         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_trigger c WHERE c.tgrelid = p_relid AND c.tgname = 'helix_ai_capture' AND c.tgparentid <> 0)
+         ORDER BY a.relid = p_relid LIMIT 1),
+        p_relid)
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._capture_root(regclass) FROM PUBLIC;
+
+-- _lock_writes (0.4.0): replace helix's capture trigger on p_relid's
+-- capture root (see _capture_root) by itself, marked 'unregistered' (it
+-- then does nothing) or not; its clones on partitions follow. CREATE
+-- TRIGGER takes a lock that waits for writes in flight and holds off new
+-- ones until the transaction ends, so a writer whose trigger read
+-- helix_ai.source before a registration changed commits first (helix_owner
+-- may not LOCK the table, but may create its trigger). Replacing a trigger
+-- makes it, and its clones, fire on origin writes only: a trigger set to
+-- ENABLE ALWAYS (only a table's owner can) is refused rather than reset.
+CREATE OR REPLACE FUNCTION helix_ai._lock_writes(p_relid regclass, p_unregistered boolean)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, helix_ai, pg_temp
+AS $$
+DECLARE
+    v_target regclass := helix_ai._capture_root(p_relid);
+    v_always regclass[];
+BEGIN
+    SELECT array_agg(t.tgrelid::regclass ORDER BY t.tgrelid) INTO v_always
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgname = 'helix_ai_capture' AND t.tgenabled = 'A'
+      AND t.tgrelid IN (SELECT v_target UNION SELECT relid FROM pg_catalog.pg_partition_tree(v_target));
+    IF v_always IS NOT NULL THEN
+        RAISE EXCEPTION 'helix: helix_ai_capture on % is ENABLE ALWAYS, which replacing it (to wait for writes in flight) would reset', array_to_string(v_always, ', ')
+            USING HINT = format('As the table''s owner, in one transaction: ALTER TABLE %s ENABLE TRIGGER helix_ai_capture; the helix call; ALTER TABLE %s ENABLE ALWAYS TRIGGER helix_ai_capture;', v_always[1], v_always[1]);
+    END IF;
+    EXECUTE format('CREATE OR REPLACE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON %s
+                    FOR EACH ROW EXECUTE FUNCTION helix_ai._capture_change(%s)',
+                   v_target, CASE WHEN p_unregistered THEN '''unregistered''' ELSE '' END);
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE EXCEPTION 'helix: % cannot (re)create its capture trigger on % or one of its partitions: %', current_user, v_target, SQLERRM
+        USING HINT = 'Grant helix_owner TRIGGER on the table and each partition (and USAGE on their schemas), then try again.';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION helix_ai._lock_writes(regclass, boolean) FROM PUBLIC;

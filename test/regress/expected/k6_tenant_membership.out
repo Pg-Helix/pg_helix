@@ -33,7 +33,7 @@ INSERT INTO public.k6_b_docs VALUES (2, 'b2');
 ERROR:  helix: role k6_app is not a member of tenant 'k6-b'
 HINT:  The extension owner or a superuser adds members: INSERT INTO helix_ai.tenant_member (tenant, member) VALUES (...).
 CONTEXT:  PL/pgSQL function _tenant() line 6 at RAISE
-PL/pgSQL function _capture_change() line 16 at assignment
+PL/pgSQL function _capture_change() line 22 at assignment
 SELECT count(*) AS sources_seen FROM helix_ai.source;
  sources_seen 
 --------------

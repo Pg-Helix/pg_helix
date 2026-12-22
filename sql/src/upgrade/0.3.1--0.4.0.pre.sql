@@ -1,0 +1,3 @@
+-- Upgrade 0.3.1 -> 0.4.0, part 1: changes to objects, made before the
+-- functions below are replaced. ci/upgrade-check.sh fails if an upgraded
+-- install's catalog differs from a fresh install.

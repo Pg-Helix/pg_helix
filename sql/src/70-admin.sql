@@ -126,6 +126,21 @@ AS $$
     FROM tables t, (VALUES ('helix_ai_capture'), ('helix_ai_no_truncate')) AS g(name)
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid = t.relid AND x.tgname = g.name)
     UNION ALL
+    -- 0.4.0: helix's capture trigger on a table no registration finds by
+    -- name: left by unregister_source (marked: it does nothing, at a cost
+    -- per write), or on a table renamed while event triggers were off
+    -- (unmarked: every write fails).
+    SELECT format('table %s has helix''s triggers but no registration: %s; its owner can drop them (DROP TRIGGER helix_ai_capture ON %s, and helix_ai_no_truncate on it and its partitions)',
+                  c.oid::regclass, CASE WHEN x.tgnargs > 0 THEN 'they do nothing' ELSE 'its writes fail' END, c.oid::regclass)
+    FROM pg_catalog.pg_trigger x
+    JOIN pg_catalog.pg_class c ON c.oid = x.tgrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE x.tgname = 'helix_ai_capture' AND x.tgparentid = 0 AND x.tgfoid = 'helix_ai._capture_change()'::regprocedure
+      -- Unmarked: only a caller who sees every tenant's registrations.
+      AND (x.tgnargs > 0 OR (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)
+           OR current_user = (SELECT o.rolname FROM owner o))
+      AND NOT EXISTS (SELECT 1 FROM helix_ai.source s WHERE s.schema_name = n.nspname AND s.table_name = c.relname)
+    UNION ALL
     SELECT format('trigger %s on %s (source %s) %s', x.tgname, t.relid::regclass, t.id, helix_ai._trigger_problem(x))
     FROM tables t JOIN pg_catalog.pg_trigger x ON x.tgrelid = t.relid AND x.tgname IN ('helix_ai_capture', 'helix_ai_no_truncate')
     WHERE helix_ai._trigger_problem(x) IS NOT NULL

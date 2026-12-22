@@ -34,16 +34,16 @@ SELECT helix_ai.register_source('public', 'k18_rls', 'k18-model', 'rev1', 'pipel
 CREATE POLICY k18_all ON public.k18_rls USING (public.k18_fn());
 ERROR:  helix: public.k18_rls is registered: policy k18_all on table public.k18_rls uses function public.k18_fn(), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 ALTER POLICY k18_app_rows ON public.k18_rls TO PUBLIC;
 ERROR:  helix: public.k18_rls is registered: policy k18_app_rows on table public.k18_rls uses function public.k18_fn(), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 -- An index the planner reads (its predicate), and a cast on a key's type.
 CREATE INDEX k18_partial ON public.k18_rls (id) WHERE public.k18_fn();
 ERROR:  helix: public.k18_rls is registered: index public.k18_partial uses function public.k18_fn(), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 CREATE TYPE public.k18_color AS ENUM ('red', 'blue');
 CREATE FUNCTION public.k18_color_text(public.k18_color) RETURNS text LANGUAGE sql AS 'SELECT $1::name::text';
 CREATE TABLE public.k18_keyed (color public.k18_color PRIMARY KEY, body text);
@@ -57,7 +57,7 @@ SELECT helix_ai.register_source('public', 'k18_keyed', 'k18-model', 'rev1', 'pip
 CREATE CAST (public.k18_color AS text) WITH FUNCTION public.k18_color_text(public.k18_color);
 ERROR:  helix: public.k18_keyed is registered: cast from public.k18_color to text uses function public.k18_color_text(public.k18_color), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 -- A cast on a type no registered table uses is no concern of helix's.
 CREATE TYPE public.k18_other AS ENUM ('x');
 CREATE FUNCTION public.k18_other_text(public.k18_other) RETURNS text LANGUAGE sql AS 'SELECT $1::name::text';
@@ -119,7 +119,7 @@ SELECT helix_ai.register_source('public', 'k18_off', 'k18-model', 'rev1', 'pipel
 ALTER TABLE public.k18_off ENABLE ROW LEVEL SECURITY;
 ERROR:  helix: public.k18_off is registered: policy k18_off_all on table public.k18_off uses function public.k18_fn(), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 -- A view a policy uses, given code later by a rule of its own.
 CREATE VIEW public.k18_ids AS SELECT g AS id FROM generate_series(1, 3) AS g;
 CREATE POLICY k18_deep_ids ON public.k18_deep USING (id IN (SELECT id FROM public.k18_ids));
@@ -127,7 +127,7 @@ ALTER TABLE public.k18_deep ENABLE ROW LEVEL SECURITY;
 CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO public.k18_ids DO INSTEAD SELECT g AS id FROM generate_series(1, 3) AS g WHERE public.k18_fn();
 ERROR:  helix: public.k18_deep is registered: rule _RETURN on view public.k18_ids uses function public.k18_fn(), owned by k18_owner (helix would run it as its owner, which acts for every tenant)
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table. Give row-level security policies that call your own functions TO your application roles (not PUBLIC), and give helix_owner a policy of its own, such as USING (true).
-CONTEXT:  PL/pgSQL function _guard_ddl() line 207 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 209 at RAISE
 -- A rule for INSERT never runs on a read; nor does a cast helix does not
 -- make (from integer to a type of k18_owner's).
 CREATE TABLE public.k18_log (id int);
@@ -186,7 +186,7 @@ ERROR:  helix: public.k18_rls is registered: index public.k18_partial uses funct
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table (check_install() lists what does not).
 CONTEXT:  PL/pgSQL function helix_ai._check_reads(oid) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_reads(v_relid)"
-PL/pgSQL function backfill(bigint,integer,boolean) line 31 at PERFORM
+PL/pgSQL function backfill(bigint,integer,boolean) line 37 at PERFORM
 CREATE TABLE public.k18_unrelated (id int);
 WARNING:  helix: public.k18_rls is registered: index public.k18_partial uses function public.k18_fn(), owned by k18_owner (helix reads none of its rows until that is fixed)
 DROP INDEX public.k18_partial;
@@ -217,11 +217,11 @@ CREATE OR REPLACE TRIGGER helix_ai_capture AFTER INSERT OR UPDATE OR DELETE ON p
 -- its writes fire no trigger of the registered table's.
 CREATE TABLE public.k18_child () INHERITS (public.k18_trg);
 ERROR:  helix: public.k18_trg is registered: table public.k18_child inherits from it: its rows would be read as this table's, but changes to them are not captured
-CONTEXT:  PL/pgSQL function _guard_ddl() line 146 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 147 at RAISE
 CREATE TABLE public.k18_stray (id int PRIMARY KEY, body text);
 ALTER TABLE public.k18_stray INHERIT public.k18_trg;
 ERROR:  helix: public.k18_trg is registered: table public.k18_stray inherits from it: its rows would be read as this table's, but changes to them are not captured
-CONTEXT:  PL/pgSQL function _guard_ddl() line 146 at RAISE
+CONTEXT:  PL/pgSQL function _guard_ddl() line 147 at RAISE
 CREATE TABLE public.k18_parent (id int PRIMARY KEY, body text);
 CREATE TABLE public.k18_parent_child () INHERITS (public.k18_parent);
 SELECT helix_ai.register_source('public', 'k18_parent', 'k18-model', 'rev1', 'pipeline-v1');
@@ -306,8 +306,8 @@ ALTER TYPE public.k18_mood ADD VALUE 'tired';
 -- with p_columns leaves out can be renamed.
 ALTER TABLE public.k18_trg RENAME COLUMN body TO title;
 ERROR:  helix: public.k18_trg is registered: the columns its values are computed from must stay as they are (the whole row)
-HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction as the extension owner or a superuser: BEGIN; DROP VIEW <schema>.<table>_ai; DELETE FROM helix_ai.source WHERE id = <its id>; SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
-CONTEXT:  PL/pgSQL function _guard_ddl() line 137 at RAISE
+HINT:  Adding or dropping a column changes every row of a registration of the whole row, and renaming one changes the input its worker is given (the row with its column names). To track only some columns, register the table again with p_columns, replacing that registration in one transaction: BEGIN; SELECT helix_ai.unregister_source(<its id>); SELECT helix_ai.register_source(...); COMMIT. Its values and jobs go with the old registration.
+CONTEXT:  PL/pgSQL function _guard_ddl() line 138 at RAISE
 CREATE TABLE public.k18_some (id int PRIMARY KEY, body text, note text);
 SELECT helix_ai.register_source('public', 'k18_some', 'k18-model', 'rev1', 'pipeline-v1', p_columns => '{body}') IS NOT NULL AS registered;
  registered 
@@ -332,11 +332,11 @@ CREATE TABLE public.k18_named (id int PRIMARY KEY, ai_status text);
 SELECT helix_ai.register_source('public', 'k18_named', 'k18-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: public.k18_named has a column named ai_status, which its view k18_named_ai adds
 HINT:  The view adds ai_value, ai_status and ai_generated_at; rename that column first.
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 139 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 142 at RAISE
 CREATE TABLE public.k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x (id int PRIMARY KEY);
 SELECT helix_ai.register_source('public', 'k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x', 'k18-model', 'rev1', 'pipeline-v1');
 ERROR:  helix: the name of public.k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x is longer than 60 bytes, so its view k18_a_table_name_long_enough_that_its_view_name_would_be_cut_x_ai would be cut short
-CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 133 at RAISE
+CONTEXT:  PL/pgSQL function register_source(name,name,text,text,text,integer,text,name[]) line 136 at RAISE
 -- L1: SQL NULL is no value; JSON null is one.
 INSERT INTO public.k18_trg VALUES (1, 'a'), (2, 'b');
 INSERT INTO helix_ai.worker_grant (member, tenant, target_model) VALUES ('helix_worker', 'k18', 'k18-model:rev1');
