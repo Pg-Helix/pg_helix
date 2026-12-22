@@ -186,7 +186,7 @@ ERROR:  helix: public.k18_rls is registered: index public.k18_partial uses funct
 HINT:  Only functions owned by a superuser or by helix_ai's owner may run when helix reads a registered table (check_install() lists what does not).
 CONTEXT:  PL/pgSQL function helix_ai._check_reads(oid) line 8 at RAISE
 SQL statement "SELECT helix_ai._check_reads(v_relid)"
-PL/pgSQL function backfill(bigint,integer,boolean) line 31 at PERFORM
+PL/pgSQL function backfill(bigint,integer,boolean) line 37 at PERFORM
 CREATE TABLE public.k18_unrelated (id int);
 WARNING:  helix: public.k18_rls is registered: index public.k18_partial uses function public.k18_fn(), owned by k18_owner (helix reads none of its rows until that is fixed)
 DROP INDEX public.k18_partial;

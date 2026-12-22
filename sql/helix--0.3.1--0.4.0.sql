@@ -884,6 +884,12 @@ BEGIN
             RAISE EXCEPTION 'helix: insufficient privilege on % to register %.% (TRIGGER privilege required)', helix_ai._capture_root(v_relid), p_schema, p_table;
         END IF;
         PERFORM helix_ai._lock_writes(v_relid, false);
+        -- A REPEATABLE READ or SERIALIZABLE snapshot was taken before that
+        -- wait, so it misses what the writers waited for committed: backfill
+        -- refuses this registration until this transaction ends.
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            PERFORM set_config('helix.registered_sources', coalesce(current_setting('helix.registered_sources', true), '') || v_id || ',', true);
+        END IF;
     END IF;
     -- Remember its partitions, so the schema-change guard sees changes.
     INSERT INTO helix_ai.partition (part, root)
@@ -1036,6 +1042,10 @@ BEGIN
 
     -- Its values and jobs go with it (ON DELETE CASCADE).
     DELETE FROM helix_ai.source WHERE id = p_source_id;
+    IF v_relid IS NULL THEN
+        RAISE WARNING 'helix: the registered table %.% was not found, so helix''s triggers on it, if it was renamed, are left as they were', v_source.schema_name, v_source.table_name
+            USING HINT = 'check_install() lists tables with helix''s capture trigger and no registration: drop their triggers.';
+    END IF;
     IF v_others IS NULL AND v_relid IS NOT NULL THEN
         DELETE FROM helix_ai.partition WHERE root = v_relid;
         -- The trigger is marked only if no table it fires for (its
@@ -1753,6 +1763,12 @@ BEGIN
     IF v_source.id IS NULL THEN
         RAISE EXCEPTION 'helix: source % not registered', p_source_id;
     END IF;
+    -- Registered in this REPEATABLE READ or SERIALIZABLE transaction (0.4.0):
+    -- its snapshot misses writes register_source waited for.
+    IF ',' || coalesce(current_setting('helix.registered_sources', true), '') LIKE '%,' || p_source_id || ',%' THEN
+        RAISE EXCEPTION 'helix: backfill source % after the transaction that registered it commits: this % transaction''s snapshot predates writes register_source waited for', p_source_id, upper(current_setting('transaction_isolation'))
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     SELECT c.oid INTO v_relid
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
@@ -2415,14 +2431,19 @@ AS $$
     FROM tables t, (VALUES ('helix_ai_capture'), ('helix_ai_no_truncate')) AS g(name)
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid = t.relid AND x.tgname = g.name)
     UNION ALL
-    -- 0.4.0: triggers left on a table whose registrations were removed:
-    -- they do nothing, at a cost per write.
-    SELECT format('table %s has helix''s triggers but no registration: they do nothing; its owner can drop them (DROP TRIGGER helix_ai_capture ON %s, and helix_ai_no_truncate on it and its partitions)', c.oid::regclass, c.oid::regclass)
+    -- 0.4.0: helix's capture trigger on a table no registration finds by
+    -- name: left by unregister_source (marked: it does nothing, at a cost
+    -- per write), or on a table renamed while event triggers were off
+    -- (unmarked: every write fails).
+    SELECT format('table %s has helix''s triggers but no registration: %s; its owner can drop them (DROP TRIGGER helix_ai_capture ON %s, and helix_ai_no_truncate on it and its partitions)',
+                  c.oid::regclass, CASE WHEN x.tgnargs > 0 THEN 'they do nothing' ELSE 'its writes fail' END, c.oid::regclass)
     FROM pg_catalog.pg_trigger x
     JOIN pg_catalog.pg_class c ON c.oid = x.tgrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE x.tgname = 'helix_ai_capture' AND x.tgparentid = 0 AND x.tgfoid = 'helix_ai._capture_change()'::regprocedure
-      AND x.tgnargs > 0
+      -- Unmarked: only a caller who sees every tenant's registrations.
+      AND (x.tgnargs > 0 OR (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)
+           OR current_user = (SELECT o.rolname FROM owner o))
       AND NOT EXISTS (SELECT 1 FROM helix_ai.source s WHERE s.schema_name = n.nspname AND s.table_name = c.relname)
     UNION ALL
     SELECT format('trigger %s on %s (source %s) %s', x.tgname, t.relid::regclass, t.id, helix_ai._trigger_problem(x))

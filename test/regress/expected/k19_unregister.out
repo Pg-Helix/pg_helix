@@ -247,4 +247,69 @@ CREATE TABLE public.k19_parts_2 PARTITION OF public.k19_parts FOR VALUES FROM (1
 INSERT INTO public.k19_parts VALUES (150, 'y');
 ALTER TABLE public.k19_parts DETACH PARTITION public.k19_parts_1;
 TRUNCATE public.k19_parts_1;
+-- REPEATABLE READ: the snapshot predates the writes register_source waited
+-- for, so backfill in the same transaction is refused; afterwards it runs.
+CREATE TABLE public.k19_rr (id int PRIMARY KEY, body text);
+INSERT INTO public.k19_rr VALUES (1, 'a');
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT helix_ai.register_source('public', 'k19_rr', 'k19-model', 'rev1', 'pipeline-v1') AS k19_rr \gset
+DO $$
+BEGIN
+    PERFORM helix_ai.backfill(s.id) FROM helix_ai.source s WHERE s.table_name = 'k19_rr';
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    RAISE NOTICE '%', regexp_replace(SQLERRM, 'source \d+', 'source <id>');
+END $$;
+NOTICE:  helix: backfill source <id> after the transaction that registered it commits: this REPEATABLE READ transaction's snapshot predates writes register_source waited for
+COMMIT;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT helix_ai.backfill(:k19_rr);
+ backfill 
+----------
+        1
+(1 row)
+
+SELECT helix_ai.backfill(:k19_rr, p_restart => true);
+ backfill 
+----------
+        0
+(1 row)
+
+COMMIT;
+SELECT helix_ai.unregister_source(:k19_rr);
+NOTICE:  helix: public.k19_rr has no registration left; its helix triggers now do nothing
+HINT:  Its owner can drop them: DROP TRIGGER helix_ai_capture ON public.k19_rr; and helix_ai_no_truncate on it and each partition.
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+-- A registration whose table was renamed while event triggers were off:
+-- only a superuser removes it; the renamed table's trigger is left as it
+-- was, and check_install() lists it.
+CREATE TABLE public.k19_lost (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'k19_lost', 'k19-model', 'rev1', 'pipeline-v1') AS k19_lost \gset
+SET session_replication_role = replica;
+ALTER TABLE public.k19_lost RENAME TO k19_lost_renamed;
+RESET session_replication_role;
+SELECT helix_ai.unregister_source(:k19_lost);
+WARNING:  helix: the registered table public.k19_lost was not found, so helix's triggers on it, if it was renamed, are left as they were
+HINT:  check_install() lists tables with helix's capture trigger and no registration: drop their triggers.
+ unregister_source 
+-------------------
+ 
+(1 row)
+
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19_lost%';
+                                                                                                            problem                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ table public.k19_lost_renamed has helix's triggers but no registration: its writes fail; its owner can drop them (DROP TRIGGER helix_ai_capture ON public.k19_lost_renamed, and helix_ai_no_truncate on it and its partitions)
+(1 row)
+
+DROP TRIGGER helix_ai_capture ON public.k19_lost_renamed;
+DROP TRIGGER helix_ai_no_truncate ON public.k19_lost_renamed;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19_lost%';
+ problem 
+---------
+(0 rows)
+
 RESET helix.tenant;

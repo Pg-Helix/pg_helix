@@ -429,6 +429,12 @@ BEGIN
             RAISE EXCEPTION 'helix: insufficient privilege on % to register %.% (TRIGGER privilege required)', helix_ai._capture_root(v_relid), p_schema, p_table;
         END IF;
         PERFORM helix_ai._lock_writes(v_relid, false);
+        -- A REPEATABLE READ or SERIALIZABLE snapshot was taken before that
+        -- wait, so it misses what the writers waited for committed: backfill
+        -- refuses this registration until this transaction ends.
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            PERFORM set_config('helix.registered_sources', coalesce(current_setting('helix.registered_sources', true), '') || v_id || ',', true);
+        END IF;
     END IF;
     -- Remember its partitions, so the schema-change guard sees changes.
     INSERT INTO helix_ai.partition (part, root)
@@ -584,6 +590,10 @@ BEGIN
 
     -- Its values and jobs go with it (ON DELETE CASCADE).
     DELETE FROM helix_ai.source WHERE id = p_source_id;
+    IF v_relid IS NULL THEN
+        RAISE WARNING 'helix: the registered table %.% was not found, so helix''s triggers on it, if it was renamed, are left as they were', v_source.schema_name, v_source.table_name
+            USING HINT = 'check_install() lists tables with helix''s capture trigger and no registration: drop their triggers.';
+    END IF;
     IF v_others IS NULL AND v_relid IS NOT NULL THEN
         DELETE FROM helix_ai.partition WHERE root = v_relid;
         -- The trigger is marked only if no table it fires for (its

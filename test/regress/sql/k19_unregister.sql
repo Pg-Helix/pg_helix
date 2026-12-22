@@ -105,4 +105,37 @@ CREATE TABLE public.k19_parts_2 PARTITION OF public.k19_parts FOR VALUES FROM (1
 INSERT INTO public.k19_parts VALUES (150, 'y');
 ALTER TABLE public.k19_parts DETACH PARTITION public.k19_parts_1;
 TRUNCATE public.k19_parts_1;
+
+-- REPEATABLE READ: the snapshot predates the writes register_source waited
+-- for, so backfill in the same transaction is refused; afterwards it runs.
+CREATE TABLE public.k19_rr (id int PRIMARY KEY, body text);
+INSERT INTO public.k19_rr VALUES (1, 'a');
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT helix_ai.register_source('public', 'k19_rr', 'k19-model', 'rev1', 'pipeline-v1') AS k19_rr \gset
+DO $$
+BEGIN
+    PERFORM helix_ai.backfill(s.id) FROM helix_ai.source s WHERE s.table_name = 'k19_rr';
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    RAISE NOTICE '%', regexp_replace(SQLERRM, 'source \d+', 'source <id>');
+END $$;
+COMMIT;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT helix_ai.backfill(:k19_rr);
+SELECT helix_ai.backfill(:k19_rr, p_restart => true);
+COMMIT;
+SELECT helix_ai.unregister_source(:k19_rr);
+
+-- A registration whose table was renamed while event triggers were off:
+-- only a superuser removes it; the renamed table's trigger is left as it
+-- was, and check_install() lists it.
+CREATE TABLE public.k19_lost (id int PRIMARY KEY, body text);
+SELECT helix_ai.register_source('public', 'k19_lost', 'k19-model', 'rev1', 'pipeline-v1') AS k19_lost \gset
+SET session_replication_role = replica;
+ALTER TABLE public.k19_lost RENAME TO k19_lost_renamed;
+RESET session_replication_role;
+SELECT helix_ai.unregister_source(:k19_lost);
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19_lost%';
+DROP TRIGGER helix_ai_capture ON public.k19_lost_renamed;
+DROP TRIGGER helix_ai_no_truncate ON public.k19_lost_renamed;
+SELECT problem FROM helix_ai.check_install() WHERE problem LIKE '%k19_lost%';
 RESET helix.tenant;
