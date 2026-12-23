@@ -8,6 +8,7 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | `unregister_source(p_source_id bigint)` | `void` | PUBLIC; needs TRIGGER on the table |
 | `request_refresh(p_source_id bigint, p_source_key jsonb)` | `uuid` (job id) | PUBLIC; needs SELECT on the table |
 | `backfill(p_source_id bigint, p_batch integer DEFAULT 1000, p_restart boolean DEFAULT false)` | `integer` (rows queued) | PUBLIC; needs SELECT on the table |
+| `retry_failed(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (values queued) | PUBLIC; needs SELECT on the table |
 | `claim_job(p_target_model text, p_lease_seconds integer DEFAULT 30, p_max_attempts integer DEFAULT 5)` | `helix_ai.job` | granted roles (`helix_worker`) |
 | `get_job_input(p_job_id uuid, p_lease_epoch integer)` | `jsonb` | granted roles (`helix_worker`) |
 | `fail_job(p_job_id uuid, p_lease_epoch integer, p_error text, p_retry_after_seconds integer DEFAULT 30)` | `boolean` | granted roles (`helix_worker`) |
@@ -18,12 +19,17 @@ All functions are in schema `helix_ai`. Defaults are shortened from what `\df he
 | `requeue_waiting(p_source_id bigint, p_batch integer DEFAULT 1000)` | `integer` (values fixed) | owner and superusers (no grant) |
 | `version()` | `text` | PUBLIC |
 
-`register_source`, `unregister_source`, `request_refresh` and `backfill` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
+`register_source`, `unregister_source`, `request_refresh`, `backfill` and `retry_failed` also require the caller to be a member of the tenant ([Tenants](setup.md#tenants)). The worker functions require a [worker grant](setup.md#worker-grants).
 
 Views:
 
 - `<schema>.<table>_ai`: the table plus `ai_value`, `ai_status`, `ai_generated_at` and `ai_ready_value` (0.4.0: `ai_value` while `ai_status` is `ready`, else NULL). Its columns are fixed when it is made: a column added to the table later is not in it.
 - `helix_ai.status`.
+- `helix_ai.queue_status` (0.4.0): one row per registration of the session's tenant (`helix.tenant`), for its members: `pending`, `ready`, `stale`, `failed` and `deleted` value counts; `open_jobs`, of which `leased_jobs` (a worker holds the lease now) and `waiting_retry_jobs` (given back with `fail_job`, not yet due); and `oldest_open_job_age`. Readable by every role; it shows nothing to a role that is not a member of the tenant. It counts every value of a registration on each read.
+
+## Monitoring and retrying
+
+Read `helix_ai.queue_status` to see whether workers keep up: a growing `oldest_open_job_age` with few `leased_jobs` means no worker is claiming that model's jobs. A value is `failed` when its job ran out of attempts (`claim_job`'s `p_max_attempts`); `job.last_error` has the last error a worker reported. Once the cause is fixed, `retry_failed(source_id)` gives each failed value a job for its row as it is now (as `request_refresh` does for one row): up to `p_batch` per call, returning how many, so call it until it returns 0. A failed value that kept an earlier value goes back to `stale`, the others to `pending`. A value whose row helix cannot find (hidden by your table's row-level security) is skipped with a NOTICE.
 
 ## Registering a table
 
