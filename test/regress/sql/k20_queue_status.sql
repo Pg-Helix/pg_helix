@@ -58,6 +58,12 @@ SET helix.tenant = 'k20-other';
 SELECT pg_temp.k20_try(:k20_id) AS other_tenant;
 SET helix.tenant = 'k20';
 
+-- An error for the whole table stops the call: here helix_owner may not
+-- read it (row 4's value is failed).
+REVOKE SELECT ON public.k20_docs FROM helix_owner;
+SELECT pg_temp.k20_try(:k20_id) AS owner_cannot_read;
+GRANT SELECT ON public.k20_docs TO helix_owner;
+
 -- Each failed value gets a job for its row as it is now; one that kept an
 -- earlier value (a stale value whose job was dead-lettered: here row 1,
 -- made so by hand) goes back to stale, the other to pending.

@@ -1844,7 +1844,7 @@ $$;
 -- locked and checked again first. One that keeps a value from before goes
 -- back to stale, else to pending. A value whose row helix cannot find
 -- (hidden by row-level security, or its key no longer reads as stored) is
--- skipped with a NOTICE. The caller needs what request_refresh needs:
+-- skipped with a NOTICE; any other error stops the call. The caller needs what request_refresh needs:
 -- membership of the tenant and SELECT on the table.
 CREATE OR REPLACE FUNCTION helix_ai.retry_failed(p_source_id bigint, p_batch integer DEFAULT 1000)
 RETURNS integer
@@ -1891,7 +1891,10 @@ BEGIN
         CONTINUE WHEN NOT FOUND OR v_status <> 'failed';
         BEGIN
             EXECUTE v_lookup INTO v_digest, v_row_key USING v_source.key_columns, v_key;
-        EXCEPTION WHEN OTHERS THEN
+        -- Only a key that no longer reads as its column's type: an error
+        -- for the whole table (privileges, a policy, a serialization
+        -- failure) stops the call rather than skip every value.
+        EXCEPTION WHEN data_exception THEN
             RAISE NOTICE 'helix: failed value % of source % not retried: %', v_key, v_source.id, SQLERRM;
             CONTINUE;
         END;
