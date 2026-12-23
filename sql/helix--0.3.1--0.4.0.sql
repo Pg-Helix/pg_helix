@@ -1838,6 +1838,83 @@ END;
 $$;
 
 
+-- retry_failed (0.4.0): values that failed (their job was dead-lettered)
+-- get a new job for their row as it is now, as request_refresh would: up to
+-- p_batch per call, returning how many; call it until it returns 0. Each is
+-- locked and checked again first. One that keeps a value from before goes
+-- back to stale, else to pending. A value whose row helix cannot find
+-- (hidden by row-level security, or its key no longer reads as stored) is
+-- skipped with a NOTICE; any other error stops the call. The caller needs what request_refresh needs:
+-- membership of the tenant and SELECT on the table.
+CREATE OR REPLACE FUNCTION helix_ai.retry_failed(p_source_id bigint, p_batch integer DEFAULT 1000)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, helix_ai, pg_temp
+SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres' SET extra_float_digits = 3 SET bytea_output = 'hex' SET lc_monetary = 'C'
+AS $$
+DECLARE
+    v_source     helix_ai.source%ROWTYPE;
+    v_relid      oid;
+    v_lookup     text;
+    v_key        jsonb;
+    v_status     helix_ai.pseudo_column_status;
+    v_generation bigint;
+    v_digest     text;
+    v_row_key    jsonb;
+    v_count      integer := 0;
+    v_batch      integer := least(greatest(coalesce(p_batch, 1000), 1), 100000);
+    v_tenant     text;
+BEGIN
+    v_tenant := helix_ai._tenant();
+    SELECT * INTO v_source FROM helix_ai.source WHERE id = p_source_id AND tenant = v_tenant;
+    IF v_source.id IS NULL THEN
+        RAISE EXCEPTION 'helix: source % not registered', p_source_id;
+    END IF;
+    SELECT c.oid INTO v_relid
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = v_source.schema_name AND c.relname = v_source.table_name AND c.relkind IN ('r', 'p');
+    IF v_relid IS NULL OR NOT pg_catalog.has_table_privilege(helix_ai._caller(), v_relid, 'SELECT') THEN
+        RAISE EXCEPTION 'helix: insufficient privilege on source % to retry its failed values', p_source_id;
+    END IF;
+    PERFORM helix_ai._check_reads(v_relid);
+    v_lookup := helix_ai._row_lookup_sql(v_source, v_relid, helix_ai._key_types(v_relid, v_source.key_columns));
+
+    FOR v_key IN
+        SELECT dv.source_key FROM helix_ai.derived_value dv
+        WHERE dv.source_id = v_source.id AND dv.status = 'failed'
+        ORDER BY dv.source_key_text
+    LOOP
+        SELECT status, generation INTO v_status, v_generation FROM helix_ai.derived_value
+        WHERE source_id = v_source.id AND source_key_text = v_key::text
+        FOR UPDATE;
+        CONTINUE WHEN NOT FOUND OR v_status <> 'failed';
+        BEGIN
+            EXECUTE v_lookup INTO v_digest, v_row_key USING v_source.key_columns, v_key;
+        -- Only a key that no longer reads as its column's type: an error
+        -- for the whole table (privileges, a policy, a serialization
+        -- failure) stops the call rather than skip every value.
+        EXCEPTION WHEN data_exception THEN
+            RAISE NOTICE 'helix: failed value % of source % not retried: %', v_key, v_source.id, SQLERRM;
+            CONTINUE;
+        END;
+        IF v_digest IS NULL OR v_row_key IS DISTINCT FROM v_key THEN
+            RAISE NOTICE 'helix: failed value % of source % not retried: its row is not found', v_key, v_source.id;
+            CONTINUE;
+        END IF;
+        UPDATE helix_ai.derived_value
+        SET status = CASE WHEN value IS NULL THEN 'pending' ELSE 'stale' END::helix_ai.pseudo_column_status,
+            source_digest = v_digest
+        WHERE source_id = v_source.id AND source_key_text = v_key::text;
+        PERFORM helix_ai._enqueue(v_source, v_key, v_digest, v_generation, true);
+        v_count := v_count + 1;
+        EXIT WHEN v_count >= v_batch;
+    END LOOP;
+    RETURN v_count;
+END;
+$$;
+
+
 -- _holds (0.3.0): was job p_job's lease at epoch p_epoch handed to the
 -- caller's role? Checked first, so another role learns nothing about the
 -- job (not even why it closed). An epoch fail_job moved past, which
@@ -3096,6 +3173,56 @@ REVOKE ALL ON FUNCTION helix_ai.unregister_source(bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION helix_ai.unregister_source(bigint) TO PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._lock_writes(regclass, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION helix_ai._capture_root(regclass) FROM PUBLIC;
+REVOKE ALL ON FUNCTION helix_ai.retry_failed(bigint, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION helix_ai.retry_failed(bigint, integer) TO PUBLIC;
+
+-- helix_ai.queue_status (0.4.0): per registration of the session's tenant
+-- (helix.tenant, for its members): how many values are in each status,
+-- and its open jobs: all, leased now, and waiting to be retried (given
+-- back by fail_job), with the age of the oldest. Values that failed are
+-- what retry_failed queues again. It reads helix_ai.job, which has no
+-- row-level security, as its owner: the tenant and membership filters are
+-- its own (security_barrier keeps a caller's functions from seeing rows
+-- before them). ponytail: counts every value and open job of a
+-- registration per read; keep counters if that gets slow.
+CREATE VIEW helix_ai.queue_status WITH (security_barrier = true) AS
+SELECT
+    s.id AS source_id,
+    s.tenant,
+    s.schema_name,
+    s.table_name,
+    s.model_id || ':' || s.model_revision AS target_model,
+    s.pipeline_version,
+    v.pending,
+    v.ready,
+    v.stale,
+    v.failed,
+    v.deleted,
+    j.open_jobs,
+    j.leased_jobs,
+    j.waiting_retry_jobs,
+    j.oldest_open_job_age
+FROM helix_ai.source s
+CROSS JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE dv.status = 'pending') AS pending,
+           count(*) FILTER (WHERE dv.status = 'ready') AS ready,
+           count(*) FILTER (WHERE dv.status = 'stale') AS stale,
+           count(*) FILTER (WHERE dv.status = 'failed') AS failed,
+           count(*) FILTER (WHERE dv.status = 'deleted') AS deleted
+    FROM helix_ai.derived_value dv WHERE dv.source_id = s.id
+) v
+CROSS JOIN LATERAL (
+    SELECT count(*) AS open_jobs,
+           count(*) FILTER (WHERE jb.deadline >= now()) AS leased_jobs,
+           count(*) FILTER (WHERE jb.deadline IS NULL AND jb.available_at > now()) AS waiting_retry_jobs,
+           now() - min(jb.created_at) AS oldest_open_job_age
+    FROM helix_ai.job jb
+    WHERE jb.source_id = s.id AND jb.completed_at IS NULL AND NOT jb.dead_letter
+) j
+WHERE s.tenant = current_setting('helix.tenant', true)
+  AND helix_ai._is_member(s.tenant);
+
+GRANT SELECT ON helix_ai.queue_status TO PUBLIC;
 
 -- <table>_ai gains ai_ready_value: ai_value when ai_status is 'ready', else
 -- NULL. Each view keeps its definition (its columns were fixed when it was

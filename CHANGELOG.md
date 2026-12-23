@@ -8,6 +8,9 @@
 
 - `<table>_ai` has a column `ai_ready_value`: `ai_value` while `ai_status` is `ready`, else NULL, so a reader that wants only current values need not check the status. The upgrade adds it, at the end, to existing views, keeping the rest of their definition, grants and options. A table with a column of that name cannot be registered (an upgraded view whose table has one is left as it is, with a warning). (`status_view`, `ci/upgrade-check.sh` "upgrade view")
 
+- `helix_ai.queue_status`: per registration of the session's tenant, value counts by status, open, leased and waiting-to-retry jobs, and the age of the oldest open job. Members of the tenant only. (`k20_queue_status`)
+- `helix_ai.retry_failed(source_id, batch)`: failed values get a job for their row as it is now; one that kept an earlier value goes back to `stale`. The caller needs what `request_refresh` needs. (`k20_queue_status`)
+
 ### Changed
 
 - Adding a registration to a table whose `helix_ai_capture` trigger is set to `ENABLE ALWAYS` (to capture what a logical replication subscriber applies) is now refused: waiting for writes in flight replaces the trigger, which would reset that setting, and only the table's owner can set it again. The table's owner runs, in one transaction, `ALTER TABLE ... ENABLE TRIGGER helix_ai_capture`, `register_source`, and `ALTER TABLE ... ENABLE ALWAYS TRIGGER helix_ai_capture`. A repeat call for an existing registration is not affected. (`k19_unregister`)

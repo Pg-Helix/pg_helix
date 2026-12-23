@@ -21,7 +21,7 @@ SELECT source_id, source_key, problem FROM helix_ai.check_consistency() ORDER BY
 -- Extension-owned objects (helix_ai itself and everything in it) are still
 -- removed cleanly.
 DROP EXTENSION helix CASCADE;
-NOTICE:  drop cascades to 89 other objects
+NOTICE:  drop cascades to 92 other objects
 DETAIL:  drop cascades to view widgets_ai
 drop cascades to view order_lines_ai
 drop cascades to view owned_by_other_ai
@@ -49,6 +49,7 @@ drop cascades to view k18_dom_ai
 drop cascades to view k18_some_ai
 drop cascades to view k18_reg_ai
 drop cascades to view k19_docs_ai
+drop cascades to view k20_docs_ai
 drop cascades to view k18_keyed_ai
 drop cascades to trigger helix_ai_capture on table widgets
 drop cascades to trigger helix_ai_capture on table order_lines
@@ -80,6 +81,7 @@ drop cascades to trigger helix_ai_capture on table k18_reg
 drop cascades to trigger helix_ai_capture on table k19_docs
 drop cascades to trigger helix_ai_capture on table k19_parts
 drop cascades to trigger helix_ai_capture on table k19_rr
+drop cascades to trigger helix_ai_capture on table k20_docs
 drop cascades to trigger helix_ai_no_truncate on table widgets
 drop cascades to trigger helix_ai_no_truncate on table order_lines
 drop cascades to trigger helix_ai_no_truncate on table owned_by_other
@@ -111,6 +113,7 @@ drop cascades to trigger helix_ai_no_truncate on table k19_docs
 drop cascades to trigger helix_ai_no_truncate on table k19_parts
 drop cascades to trigger helix_ai_no_truncate on table k19_parts_1
 drop cascades to trigger helix_ai_no_truncate on table k19_rr
+drop cascades to trigger helix_ai_no_truncate on table k20_docs
 SELECT count(*) AS leftover_schema FROM pg_namespace WHERE nspname = 'helix_ai';
  leftover_schema 
 -----------------
